@@ -1,5 +1,15 @@
 # Factory Ops changelog
 
+## v0.1.4
+
+### Players
+
+- Machines now cost money to run only while they are working. Idle, starved, blocked, or broken machines cost nothing.
+- Running costs are about half of what they were: 0.5% of a machine's price per minute while it works, in steps of $0.50, with a minimum of $0.50. The research lab fee is unchanged.
+- Switch any producing machine, research lab, or elevator off and on from the machine panel or the right-click menu. A switched-off machine is dimmed on the board, shows a power badge, costs nothing, and is counted in the machine status summary.
+
+[Changes since v0.1.3](https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game/compare/v0.1.3...v0.1.4)
+
 ## v0.1.3
 
 ### Players

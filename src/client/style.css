@@ -162,6 +162,8 @@ img.icon { display: inline-block; vertical-align: middle; }
 .status-blocked { color: var(--bad); }
 .status-broken { color: var(--bad); font-weight: 600; }
 .status-idle { color: var(--muted); }
+.status-off { color: var(--muted); font-weight: 600; }
+button.power.is-off { border-color: var(--good); }
 .inspector .insp-head { display: flex; gap: 10px; align-items: center; margin-bottom: 6px; }
 .inspector .field { display: block; margin-top: 8px; color: var(--muted); font-size: 12px; }
 .inspector .field select { margin-top: 2px; }

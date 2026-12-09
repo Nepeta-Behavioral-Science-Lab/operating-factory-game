@@ -22,7 +22,7 @@ export interface BeltSlot extends Unit {
   progress: number;
 }
 
-export type MachineStatus = 'working' | 'starved' | 'blocked' | 'idle' | 'broken' | 'noCash';
+export type MachineStatus = 'working' | 'starved' | 'blocked' | 'idle' | 'broken' | 'noCash' | 'off';
 
 export interface Entity {
   id: number;
@@ -52,6 +52,8 @@ export interface Entity {
   rateLimit: number | null;
   /** Remaining repair ticks while broken down. */
   brokenTicks: number;
+  /** Switched off by the player: it does not work and costs nothing to run. */
+  off: boolean;
   /** Round-robin pointer for splitters, mergers and machines with several outputs. */
   rr: number;
   /** Sides a machine delivers to, relative to its direction: 1 front, 2 right, 4 back, 8 left. */
@@ -234,6 +236,7 @@ export type Action =
   | { type: 'setRecipe'; x: number; y: number; recipe: string }
   | { type: 'setBufferCap'; x: number; y: number; cap: number | null }
   | { type: 'setRate'; x: number; y: number; perMin: number | null }
+  | { type: 'setPower'; x: number; y: number; on: boolean }
   | { type: 'setOutputs'; x: number; y: number; sides: number }
   | { type: 'setPorts'; x: number; y: number; ports: number | null }
   | { type: 'setRoute'; x: number; y: number; mode: RouteMode; filter?: string | null }
@@ -563,6 +566,7 @@ function newEntity(state: GameState, type: string, x: number, y: number, dir: Di
     bufferCap: null,
     rateLimit: null,
     brokenTicks: 0,
+    off: false,
     rr: 0,
     outSides: SIDE_FRONT,
     outPorts: null,
@@ -851,6 +855,16 @@ export function applyAction(state: GameState, data: GameData, a: Action): Action
       if (rk !== 'extractor' && rk !== 'purchaser') return { ok: false, error: 'Only extractors have a release limit.' };
       if (a.perMin !== null && (!Number.isInteger(a.perMin) || a.perMin < 1 || a.perMin > 600)) return { ok: false, error: 'Release limit must be 1 to 600 per minute.' };
       e.rateLimit = a.perMin;
+      return { ok: true };
+    }
+    case 'setPower': {
+      const e = getEntity(state, a.x, a.y);
+      if (!e) return { ok: false, error: 'No machine here.' };
+      if (!hasPowerSwitch(data, e.type)) return { ok: false, error: 'This machine has no on/off switch.' };
+      if (typeof a.on !== 'boolean') return { ok: false, error: 'Choose on or off.' };
+      e.off = !a.on;
+      if (e.off) e.status = 'off';
+      else if (e.status === 'off') e.status = 'idle';
       return { ok: true };
     }
     case 'setOutputs': {
@@ -1434,6 +1448,12 @@ function stepInspector(state: GameState, data: GameData, e: Entity, def: Machine
   return true;
 }
 
+/** Machines the player can switch off: everything that works or carries, but not belts, splitters, mergers or sales docks. */
+export function hasPowerSwitch(data: GameData, type: string): boolean {
+  const kind = data.machines[type]?.kind;
+  return kind === 'converter' || kind === 'extractor' || kind === 'inspector' || kind === 'purchaser' || kind === 'lab' || kind === 'elevator';
+}
+
 /** Advance the simulation by one tick. */
 export function step(state: GameState, data: GameData): void {
   const beltSpeed = researchMultiplier(state, data, 'beltSpeed');
@@ -1443,8 +1463,14 @@ export function step(state: GameState, data: GameData): void {
   for (const k in state.entities) {
     const e = state.entities[k];
     const def = data.machines[e.type];
-    // A lab pays its own running cost, per level and only while cash lasts (see stepLab).
-    if (def.kind !== 'lab') runCostPerTick += def.runCostPerMin / (60 * data.tickRate);
+    // A machine pays its full running cost only on ticks it works; standing idle (starved, blocked,
+    // broken or simply unused) costs the standby share. A lab pays its own cost (see stepLab).
+    // A machine switched off costs nothing.
+    const fullPerTick = def.kind === 'lab' || e.off ? 0 : def.runCostPerMin / (60 * data.tickRate);
+    if (def.kind === 'elevator') {
+      if (e.off) continue; // holds what it carries until switched on again
+      runCostPerTick += fullPerTick * (e.belt ? 1 : data.idleCostShare);
+    }
     switch (def.kind) {
       case 'conveyor':
         if (e.belt) {
@@ -1479,7 +1505,10 @@ export function step(state: GameState, data: GameData): void {
         continue;
     }
     let busy = false;
-    if (e.brokenTicks > 0) {
+    if (e.off) {
+      if (e.brokenTicks > 0) e.brokenTicks -= 1; // repairs go on while it is off
+      e.status = 'off';
+    } else if (e.brokenTicks > 0) {
       e.brokenTicks -= 1;
       e.status = 'broken';
     } else {
@@ -1495,6 +1524,7 @@ export function step(state: GameState, data: GameData): void {
       }
     }
     e.util += ((busy ? 1 : 0) - e.util) * alpha;
+    runCostPerTick += fullPerTick * (busy ? 1 : data.idleCostShare);
     pushOutput(state, data, e);
   }
 
@@ -1617,6 +1647,7 @@ export function deserialize(json: string): GameState {
     e.bufferCap ??= null;
     e.rateLimit ??= null;
     e.brokenTicks ??= 0;
+    e.off ??= false;
     e.rr ??= 0;
     e.outSides ??= SIDE_FRONT;
     e.outPorts ??= null;

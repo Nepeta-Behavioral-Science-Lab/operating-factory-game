@@ -133,6 +133,11 @@ export interface GameData {
   beltTicks: number;
   /** Holding cost in game dollars per item per second of work in progress. */
   holdingCostPerItemSec: number;
+  /** Running cost (runCostPerMin) is set at 0.5% of a machine's price per minute while it works,
+   *  in steps of $0.50 and at least $0.50 (the research lab has its own per-level fee).
+   *  Share of a machine's running cost (runCostPerMin) charged while it stands idle, starved, blocked
+   *  or broken; the full cost is charged only while it works. */
+  idleCostShare: number;
   /** Share of the price paid for units sold above market demand. */
   oversupplyPriceFactor: number;
   /** Research points earned per game dollar of revenue. */
@@ -157,6 +162,7 @@ export const DEFAULT_DATA: GameData = {
   beltTicks: 5,
   liftTicks: 15,
   holdingCostPerItemSec: 0.005,
+  idleCostShare: 0,
   oversupplyPriceFactor: 0.3,
   // Research points come from the research lab, not from sales.
   researchPerRevenue: 0,
@@ -274,36 +280,36 @@ export const DEFAULT_DATA: GameData = {
   ]),
   machines: list<MachineDef>([
     { id: 'conveyor', name: 'Conveyor', kind: 'conveyor', category: 'logistics', cost: 5, runCostPerMin: 0, label: '', color: '#3a3f47' },
-    { id: 'extractor', name: 'Extractor', kind: 'extractor', category: 'logistics', size: 2, cost: 50, runCostPerMin: 1, extractTicks: 20, label: 'EX', color: '#5c6b3a' },
+    { id: 'extractor', name: 'Extractor', kind: 'extractor', category: 'logistics', size: 2, cost: 50, runCostPerMin: 0.5, extractTicks: 20, label: 'EX', color: '#5c6b3a' },
     { id: 'splitter', name: 'Splitter', kind: 'splitter', category: 'logistics', cost: 20, runCostPerMin: 0, label: 'SP', color: '#5b5f97' },
     { id: 'merger', name: 'Merger', kind: 'merger', category: 'logistics', cost: 20, runCostPerMin: 0, label: 'MG', color: '#3f7f8c' },
-    { id: 'inspector', name: 'Inspection station', kind: 'inspector', category: 'assembly', cost: 120, runCostPerMin: 2, extractTicks: 8, research: 'quality_control', label: 'QC', color: '#7b3f8c' },
+    { id: 'inspector', name: 'Inspection station', kind: 'inspector', category: 'assembly', cost: 120, runCostPerMin: 0.5, extractTicks: 8, research: 'quality_control', label: 'QC', color: '#7b3f8c' },
     { id: 'sales_dock', name: 'Sales dock', kind: 'seller', category: 'trade', size: 2, cost: 100, runCostPerMin: 0, label: '$', color: '#2e7d32' },
-    { id: 'melter', floor: 1, name: 'Melter', kind: 'converter', category: 'metal', size: 2, cost: 100, runCostPerMin: 3, recipes: ['melt'], label: 'ML', color: '#a5402d' },
-    { id: 'roller', floor: 1, name: 'Roller', kind: 'converter', category: 'metal', size: 2, cost: 150, runCostPerMin: 3, recipes: ['roll'], label: 'RL', color: '#3d6fa3' },
-    { id: 'rod_drawer', floor: 1, name: 'Rod drawer', kind: 'converter', category: 'metal', w: 3, h: 1, cost: 150, runCostPerMin: 3, recipes: ['draw_rod'], research: 'rods_bolts', label: 'RD', color: '#35577a' },
-    { id: 'bolt_header', floor: 1, name: 'Bolt header', kind: 'converter', category: 'metal', cost: 150, runCostPerMin: 3, recipes: ['head_bolts'], research: 'rods_bolts', label: 'BH', color: '#9c8a2e' },
-    { id: 'welder', floor: 1, name: 'Welder', kind: 'converter', category: 'metal', w: 2, h: 3, cost: 300, runCostPerMin: 5, recipes: ['weld_frame'], research: 'welding', label: 'WD', color: '#274d73' },
-    { id: 'assembly_bench', floor: 1, name: 'Assembly bench', kind: 'converter', category: 'assembly', size: 3, cost: 250, runCostPerMin: 5, recipes: ['assemble_shelf', 'assemble_chair', 'assemble_desk'], research: 'welding', label: 'AB', color: '#1f6b5e' },
-    { id: 'sawmill', floor: 1, name: 'Sawmill', kind: 'converter', category: 'wood', w: 3, h: 2, cost: 150, runCostPerMin: 3, recipes: ['saw'], research: 'woodworking', label: 'SW', color: '#6b4626' },
-    { id: 'glue_cooker', floor: 1, name: 'Glue cooker', kind: 'converter', category: 'wood', w: 1, h: 2, cost: 120, runCostPerMin: 2, recipes: ['cook_glue'], research: 'woodworking', label: 'GC', color: '#b08a2a' },
-    { id: 'board_press', floor: 1, name: 'Board press', kind: 'converter', category: 'wood', size: 2, cost: 200, runCostPerMin: 4, recipes: ['press_board'], research: 'woodworking', label: 'BP', color: '#8a6234' },
+    { id: 'melter', floor: 1, name: 'Melter', kind: 'converter', category: 'metal', size: 2, cost: 100, runCostPerMin: 0.5, recipes: ['melt'], label: 'ML', color: '#a5402d' },
+    { id: 'roller', floor: 1, name: 'Roller', kind: 'converter', category: 'metal', size: 2, cost: 150, runCostPerMin: 1, recipes: ['roll'], label: 'RL', color: '#3d6fa3' },
+    { id: 'rod_drawer', floor: 1, name: 'Rod drawer', kind: 'converter', category: 'metal', w: 3, h: 1, cost: 150, runCostPerMin: 1, recipes: ['draw_rod'], research: 'rods_bolts', label: 'RD', color: '#35577a' },
+    { id: 'bolt_header', floor: 1, name: 'Bolt header', kind: 'converter', category: 'metal', cost: 150, runCostPerMin: 1, recipes: ['head_bolts'], research: 'rods_bolts', label: 'BH', color: '#9c8a2e' },
+    { id: 'welder', floor: 1, name: 'Welder', kind: 'converter', category: 'metal', w: 2, h: 3, cost: 300, runCostPerMin: 1.5, recipes: ['weld_frame'], research: 'welding', label: 'WD', color: '#274d73' },
+    { id: 'assembly_bench', floor: 1, name: 'Assembly bench', kind: 'converter', category: 'assembly', size: 3, cost: 250, runCostPerMin: 1.5, recipes: ['assemble_shelf', 'assemble_chair', 'assemble_desk'], research: 'welding', label: 'AB', color: '#1f6b5e' },
+    { id: 'sawmill', floor: 1, name: 'Sawmill', kind: 'converter', category: 'wood', w: 3, h: 2, cost: 150, runCostPerMin: 1, recipes: ['saw'], research: 'woodworking', label: 'SW', color: '#6b4626' },
+    { id: 'glue_cooker', floor: 1, name: 'Glue cooker', kind: 'converter', category: 'wood', w: 1, h: 2, cost: 120, runCostPerMin: 0.5, recipes: ['cook_glue'], research: 'woodworking', label: 'GC', color: '#b08a2a' },
+    { id: 'board_press', floor: 1, name: 'Board press', kind: 'converter', category: 'wood', size: 2, cost: 200, runCostPerMin: 1, recipes: ['press_board'], research: 'woodworking', label: 'BP', color: '#8a6234' },
     // Floor 2, electronics
-    { id: 'wire_drawer', floor: 2, name: 'Wire drawer', kind: 'converter', category: 'electronics', w: 4, h: 1, cost: 400, runCostPerMin: 6, recipes: ['draw_wire'], research: 'electronics', label: 'WR', color: '#b3622b' },
-    { id: 'injection_molder', floor: 2, name: 'Injection molder', kind: 'converter', category: 'electronics', w: 2, h: 3, cost: 500, runCostPerMin: 8, recipes: ['mold_casing'], research: 'electronics', label: 'IM', color: '#3f86b3' },
-    { id: 'motor_winder', floor: 2, name: 'Motor winder', kind: 'converter', category: 'electronics', size: 2, cost: 800, runCostPerMin: 10, recipes: ['wind_motor'], research: 'electronics', label: 'MW', color: '#4a6c8c' },
-    { id: 'crystal_furnace', floor: 2, name: 'Crystal furnace', kind: 'converter', category: 'electronics', size: 3, cost: 1200, runCostPerMin: 15, recipes: ['grow_wafer'], research: 'semiconductors', label: 'CF', color: '#6a5fb3' },
-    { id: 'chip_fab', floor: 2, name: 'Chip fab', kind: 'converter', category: 'electronics', w: 4, h: 2, cost: 1800, runCostPerMin: 20, recipes: ['etch_chip'], research: 'semiconductors', label: 'CH', color: '#2d3640' },
-    { id: 'board_printer', floor: 2, name: 'Board printer', kind: 'converter', category: 'electronics', w: 2, h: 4, cost: 1200, runCostPerMin: 15, recipes: ['print_board'], research: 'semiconductors', label: 'BP', color: '#2f8f4e' },
-    { id: 'electronics_bench', floor: 2, name: 'Electronics bench', kind: 'converter', category: 'assembly', w: 4, h: 3, cost: 1500, runCostPerMin: 20, recipes: ['assemble_fan', 'assemble_radio', 'assemble_laptop'], research: 'electronics', label: 'EB', color: '#2b7a8c' },
+    { id: 'wire_drawer', floor: 2, name: 'Wire drawer', kind: 'converter', category: 'electronics', w: 4, h: 1, cost: 400, runCostPerMin: 2, recipes: ['draw_wire'], research: 'electronics', label: 'WR', color: '#b3622b' },
+    { id: 'injection_molder', floor: 2, name: 'Injection molder', kind: 'converter', category: 'electronics', w: 2, h: 3, cost: 500, runCostPerMin: 2.5, recipes: ['mold_casing'], research: 'electronics', label: 'IM', color: '#3f86b3' },
+    { id: 'motor_winder', floor: 2, name: 'Motor winder', kind: 'converter', category: 'electronics', size: 2, cost: 800, runCostPerMin: 4, recipes: ['wind_motor'], research: 'electronics', label: 'MW', color: '#4a6c8c' },
+    { id: 'crystal_furnace', floor: 2, name: 'Crystal furnace', kind: 'converter', category: 'electronics', size: 3, cost: 1200, runCostPerMin: 6, recipes: ['grow_wafer'], research: 'semiconductors', label: 'CF', color: '#6a5fb3' },
+    { id: 'chip_fab', floor: 2, name: 'Chip fab', kind: 'converter', category: 'electronics', w: 4, h: 2, cost: 1800, runCostPerMin: 9, recipes: ['etch_chip'], research: 'semiconductors', label: 'CH', color: '#2d3640' },
+    { id: 'board_printer', floor: 2, name: 'Board printer', kind: 'converter', category: 'electronics', w: 2, h: 4, cost: 1200, runCostPerMin: 6, recipes: ['print_board'], research: 'semiconductors', label: 'BP', color: '#2f8f4e' },
+    { id: 'electronics_bench', floor: 2, name: 'Electronics bench', kind: 'converter', category: 'assembly', w: 4, h: 3, cost: 1500, runCostPerMin: 7.5, recipes: ['assemble_fan', 'assemble_radio', 'assemble_laptop'], research: 'electronics', label: 'EB', color: '#2b7a8c' },
     // Floor 3, e-mobility and robots
-    { id: 'smelter', floor: 3, name: 'Smelter', kind: 'converter', category: 'mobility', size: 3, cost: 2000, runCostPerMin: 20, recipes: ['smelt_aluminium'], research: 'batteries', label: 'SM', color: '#a04a35' },
-    { id: 'cell_line', floor: 3, name: 'Cell line', kind: 'converter', category: 'mobility', w: 5, h: 2, cost: 2400, runCostPerMin: 25, recipes: ['make_cell'], research: 'batteries', label: 'CL', color: '#3f9a5a' },
-    { id: 'tire_press', floor: 3, name: 'Tire press', kind: 'converter', category: 'mobility', size: 2, cost: 1200, runCostPerMin: 12, recipes: ['press_tire'], research: 'batteries', label: 'TP', color: '#3a3a3a' },
-    { id: 'pack_assembler', floor: 3, name: 'Pack assembler', kind: 'converter', category: 'mobility', w: 3, h: 2, cost: 2800, runCostPerMin: 30, recipes: ['build_pack'], research: 'batteries', label: 'PA', color: '#2f6b48' },
-    { id: 'servo_bench', floor: 3, name: 'Servo bench', kind: 'converter', category: 'mobility', w: 2, h: 3, cost: 2400, runCostPerMin: 25, recipes: ['build_servo'], research: 'automation', label: 'SV', color: '#d99a2b' },
-    { id: 'chassis_jig', floor: 3, name: 'Chassis jig', kind: 'converter', category: 'mobility', size: 4, cost: 4000, runCostPerMin: 40, recipes: ['build_chassis'], research: 'e_vehicles', label: 'CJ', color: '#5b6672' },
-    { id: 'final_line', floor: 3, name: 'Final assembly line', kind: 'converter', category: 'assembly', w: 6, h: 3, cost: 6000, runCostPerMin: 60, recipes: ['assemble_scooter', 'assemble_arm', 'assemble_car'], research: 'batteries', label: 'FA', color: '#2f5fa8' },
+    { id: 'smelter', floor: 3, name: 'Smelter', kind: 'converter', category: 'mobility', size: 3, cost: 2000, runCostPerMin: 10, recipes: ['smelt_aluminium'], research: 'batteries', label: 'SM', color: '#a04a35' },
+    { id: 'cell_line', floor: 3, name: 'Cell line', kind: 'converter', category: 'mobility', w: 5, h: 2, cost: 2400, runCostPerMin: 12, recipes: ['make_cell'], research: 'batteries', label: 'CL', color: '#3f9a5a' },
+    { id: 'tire_press', floor: 3, name: 'Tire press', kind: 'converter', category: 'mobility', size: 2, cost: 1200, runCostPerMin: 6, recipes: ['press_tire'], research: 'batteries', label: 'TP', color: '#3a3a3a' },
+    { id: 'pack_assembler', floor: 3, name: 'Pack assembler', kind: 'converter', category: 'mobility', w: 3, h: 2, cost: 2800, runCostPerMin: 14, recipes: ['build_pack'], research: 'batteries', label: 'PA', color: '#2f6b48' },
+    { id: 'servo_bench', floor: 3, name: 'Servo bench', kind: 'converter', category: 'mobility', w: 2, h: 3, cost: 2400, runCostPerMin: 12, recipes: ['build_servo'], research: 'automation', label: 'SV', color: '#d99a2b' },
+    { id: 'chassis_jig', floor: 3, name: 'Chassis jig', kind: 'converter', category: 'mobility', size: 4, cost: 4000, runCostPerMin: 20, recipes: ['build_chassis'], research: 'e_vehicles', label: 'CJ', color: '#5b6672' },
+    { id: 'final_line', floor: 3, name: 'Final assembly line', kind: 'converter', category: 'assembly', w: 6, h: 3, cost: 6000, runCostPerMin: 30, recipes: ['assemble_scooter', 'assemble_arm', 'assemble_car'], research: 'batteries', label: 'FA', color: '#2f5fa8' },
     { id: 'lift_up', name: 'Freight elevator (up)', kind: 'elevator', category: 'logistics', lift: 1, cost: 150, runCostPerMin: 1, label: 'UP', color: '#4f5d6e' },
     { id: 'lift_down', name: 'Freight elevator (down)', kind: 'elevator', category: 'logistics', lift: -1, cost: 150, runCostPerMin: 1, label: 'DN', color: '#4f5d6e' },
     { id: 'purchasing_dock', name: 'Purchasing dock', kind: 'purchaser', category: 'trade', size: 2, cost: 150, runCostPerMin: 1, extractTicks: 10, label: 'PD', color: '#7a5c2e' },

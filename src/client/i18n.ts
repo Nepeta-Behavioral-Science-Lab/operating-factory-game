@@ -88,7 +88,7 @@ const UI: Record<string, [string, string]> = {
   guideScroll: ['Scroll the wheel or pinch to zoom.', '捲動滾輪，或用雙指縮放。'],
   guidePlace: ['Choose a machine and click to place it. On touchscreens, tap once to aim and again to place.', '選取機台後按一下即可放置。使用觸控螢幕時，先點選位置，再點一下確認。'],
   guideBelt: ['Choose a conveyor, then drag to lay a belt. With the sell tool, click or drag over belts to sell them at once.', '選取輸送帶，再拖曳鋪設。使用出售工具時，點擊或拖曳輸送帶即可立即出售。'],
-  guideInspect: ['Click a machine to inspect it. Right-click for output and sale controls. On a touchscreen, tap once to open both.', '按一下機台可查看狀態與設定，按右鍵可開啟出料與出售選單。使用觸控螢幕時，輕點機台即可同時開啟兩者。'],
+  guideInspect: ['Click a machine to inspect it. Right-click for output, on/off and sale controls. On a touchscreen, tap once to open both.', '按一下機台可查看狀態與設定，按右鍵可開啟出料、開關機與出售選單。使用觸控螢幕時，輕點機台即可同時開啟兩者。'],
   guidePeek: ['Hold the right mouse button on a build item to read its description.', '在建造清單的項目上按住滑鼠右鍵，可查看說明。'],
   guidePan: ['Pan the view', '移動畫面'],
   guideZoom: ['Zoom in or out', '放大或縮小'],
@@ -125,11 +125,11 @@ const UI: Record<string, [string, string]> = {
   tapAgainToPlace: ['Tap the same spot again, or Place here', '再點一次同一位置，或按「放置於此」'],
   cashOutTitle: ['Out of cash.', '現金已用盡。'],
   cashCreditGoneTitle: ['Out of cash and credit.', '現金與信用額度皆已用盡。'],
-  cashOutBody: ['Machines have stopped buying materials ({n} waiting), but running costs continue, so the factory cannot earn its way back.',
-    '{n} 台機器已停止購料，但運轉成本仍持續扣除，工廠無法靠生產回收資金。'],
+  cashOutBody: ['Machines have stopped buying materials ({n} waiting). Idle machines cost nothing, but nothing is made or sold until cash comes in.',
+    '{n} 台機器已停止購料。閒置的機台不收運轉成本，但在取得資金前無法生產或銷售。'],
   cashCreditTitle: ['Cash has run out.', '現金已用盡。'],
-  cashCreditBody: ['Materials are now bought on credit: {left} of your {limit} credit is left. Running costs continue, and when the credit is used up, production stops.',
-    '目前以信用額度購買原料：{limit} 的額度尚餘 {left}。運轉成本仍持續扣除，額度用完後生產將會停止。'],
+  cashCreditBody: ['Materials are now bought on credit: {left} of your {limit} credit is left. Working machines still pay their running costs, and when the credit is used up, production stops.',
+    '目前以信用額度購買原料：{limit} 的額度尚餘 {left}。運轉中的機台仍須支付運轉成本，額度用完後生產將會停止。'],
   cashPause: ['Press Pause (Space) to stop losing money while you decide what to do.', '可先按「暫停」（空白鍵）停止虧損，再思考如何處理。'],
   cashPaused: ['The game is paused, so no money is lost while you decide.', '遊戲已暫停，思考期間不會再虧損。'],
   cashPauseCompete: ['The competition clock keeps running, so act quickly.', '競賽時間仍在進行，請盡快處理。'],
@@ -288,6 +288,13 @@ const UI: Record<string, [string, string]> = {
   dir3: ['Up', '上'],
   turn90: ['Turn 90°', '轉向 90°'],
   runCost: ['running cost', '運轉成本'],
+  idleCost: ['idle', '閒置'],
+  power: ['Power', '電源'],
+  powerOn: ['On', '開機'],
+  powerOff: ['Off', '關機'],
+  switchOn: ['Switch on', '開機'],
+  switchOff: ['Switch off', '關機'],
+  powerInfo: ['A machine that is switched off does not work and costs nothing to run. A machine that is on but has nothing to do costs nothing either; it pays its running cost only while it works.', '關機的機台不會運轉，也不需支付運轉成本。開機但沒有工作的機台同樣不收費；只有實際運轉時才支付運轉成本。'],
   upTo: ['up to', '最多'],
   specExtractor: ['Place it on a deposit. Each deposit cell under it mines {n} units per minute (up to {max} per minute when fully on a deposit). Every unit released is bought: scrap and resin $1, timber $2.', '須放在礦區上。每個覆蓋礦區的格子每分鐘開採 {n} 個（完全覆蓋時每分鐘最多 {max} 個）。每投料一個單位都須購買：廢鋼與松脂 $1，木材 $2。'],
   specUpgrade: ['Each upgrade makes it faster.', '每次升級都會提高速度。'],
@@ -577,7 +584,7 @@ const MILESTONE_ZH: Record<string, [string, string]> = {
   national_brand: ['全國品牌', '銷售收入達到 $60,000，開放三樓與電動載具研發。'],
 };
 const STATUS: Record<string, [string, string]> = {
-  working: ['working', '運轉中'], starved: ['starved', '缺料'], blocked: ['blocked', '堵塞'], idle: ['idle', '閒置'], broken: ['broken down', '故障'], noCash: ['waiting for cash', '資金不足待料'],
+  working: ['working', '運轉中'], starved: ['starved', '缺料'], blocked: ['blocked', '堵塞'], idle: ['idle', '閒置'], broken: ['broken down', '故障'], noCash: ['waiting for cash', '資金不足待料'], off: ['switched off', '已關機'],
 };
 
 const d = DEFAULT_DATA;

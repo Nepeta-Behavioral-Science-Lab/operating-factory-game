@@ -1,6 +1,6 @@
 import {
   DEFAULT_DATA, DX, DY, LEVELS, MAX_BUFFER, STARTER_MAP, FREE_MAPS, applyAction, canBuild, createGame, createLevelGame, deserialize,
-  ROUTE_MODES, zonePrice, portMask, portSlots, dimsOf, entityCells, entityFront, footprint, hasOutputSides, outputDirs, outputPorts, sideCell, getEntity, goalStatus, inputCap, isUnlocked, kpis, machineSpeed,
+  ROUTE_MODES, zonePrice, portMask, portSlots, dimsOf, entityCells, entityFront, footprint, hasOutputSides, hasPowerSwitch, outputDirs, outputPorts, sideCell, getEntity, goalStatus, inputCap, isUnlocked, kpis, machineSpeed,
   MAX_SELL_AREA, CELL_PRICE, ESCALATION, EXPANSION_PRESETS, FIT_OUT_CELLS, MAX_AREAS, withExpansion, zoneFloor, extractorCapacity, UNDO_SELL_TICKS, newProgress, rebuildOccupancy, refundOf, serialize, step, updateLevel, upgradeCost, labRates, milestoneProgress, bomTotals, cycleSeconds, machineFor, recipeFor, floorOpen, purchasable, purchasePrice, startAtTier, maxStartTier,
   CREDIT_LIMIT_CHOICES, DEFAULT_CREDIT_LIMIT, creditLeft, creditLimitOf,
   tierAllowed, milestoneTier, researchTier, DEFECT_RATE_CHOICES, DEFAULT_DEFECT_RATE, SIX_SIGMA_RATE, SIX_SIGMA_RP, defectRateOf, productionRates, marketQuote, extractorSource,
@@ -622,7 +622,7 @@ function renderPanels(force = false) {
     counts.set(e.status, (counts.get(e.status) ?? 0) + 1);
   }
   renderCashAlert(counts.get('noCash') ?? 0);
-  const statusOrder: Entity['status'][] = ['broken', 'blocked', 'noCash', 'starved', 'working', 'idle'];
+  const statusOrder: Entity['status'][] = ['broken', 'blocked', 'noCash', 'starved', 'working', 'idle', 'off'];
   const statuses = statusOrder.filter(status => counts.has(status)).map(status =>
     `<span class="kpi-state status-${status}">${esc(statusName(status))} <b>${counts.get(status)}</b></span>`
   ).join('');
@@ -719,10 +719,11 @@ function renderLevelPanel() {
     <div class="actions">${more}<button data-act="restart">${t('restart')}</button></div>`);
 }
 
-/** " · running cost $X/min" for a machine type; a lab's cost is per level. */
+/** " · running cost $X/min (idle $Y)" for a machine type; a lab's cost is per level and has no idle rate. */
 function runCostLabel(def: MachineDef): string {
   if (!def.runCostPerMin) return '';
-  return ` · ${t('runCost')} ${money(def.runCostPerMin)}${t('perMin')}${def.kind === 'lab' ? t('perLevel') : ''}`;
+  if (def.kind === 'lab') return ` · ${t('runCost')} ${money(def.runCostPerMin)}${t('perMin')}${t('perLevel')}`;
+  return ` · ${t('runCost')} ${moneyExact(def.runCostPerMin)}${t('perMin')} (${t('idleCost')} ${moneyExact(def.runCostPerMin * data.idleCostShare)})`;
 }
 
 /** Specifications of a machine type, for planning before it is built. */
@@ -784,6 +785,9 @@ function specBody(type: string, level = 1, sixSigma = false): string {
 function statusHtml(e: Entity): string {
   const def = data.machines[e.type];
   const parts: string[] = [];
+  if (hasPowerSwitch(data, e.type)) {
+    parts.push(`<div class="row"><span>${t('power')}</span><span class="${e.off ? 'status-off' : 'status-working'}">${t(e.off ? 'powerOff' : 'powerOn')}</span></div>`);
+  }
   if (def.kind === 'converter' || def.kind === 'extractor' || def.kind === 'inspector' || def.kind === 'purchaser') {
     parts.push(`<div class="row"><span>${t('status')}</span><span class="status-${e.status}">${statusName(e.status)}${e.status === 'broken' ? ` (${Math.ceil(e.brokenTicks / data.tickRate)} s)` : ''}</span></div>`);
     parts.push(`<div class="row"><span>${t('util')}</span><span>${Math.round(e.util * 100)}%</span></div><div class="bar"><span style="width:${Math.round(e.util * 100)}%"></span></div>`);
@@ -878,6 +882,7 @@ function zoneHtml(id: string): string | null {
 
 function quickStatus(e: Entity): string {
   const kind = data.machines[e.type].kind;
+  if (e.off) return `<span class="status-off">${statusName('off')}</span>`;
   if (kind === 'conveyor' || kind === 'elevator') {
     return e.belt ? `${t('carrying')} · ${esc(itemName(e.belt.item))}` : t('awaitingItem');
   }
@@ -909,7 +914,7 @@ function renderQuickMachine(e: Entity) {
     `<strong>${t(hasFacing(e.type) ? 'facing' : 'outputDirection')}</strong>${outputEditorHtml(e, true)}${resetPorts}`);
   updateInspectorSection('quick-actions', quickSelling
     ? `<button class="danger" data-act="confirm-quick-sale">${t('confirmSale')} (+${refund})</button><button data-act="cancel-quick-sale">${t('cancel')}</button>`
-    : `<button class="sell" data-act="quick-sale">${t('sell')} (+${refund})</button>`);
+    : `${powerButtonHtml(e)}<button class="sell" data-act="quick-sale">${t('sell')} (+${refund})</button>`);
   if (!narrowBoard.matches) placeNear(quickEl, { x: e.x, y: e.y, ...dimsOf(data, e.type, e.dir) });
 }
 
@@ -1035,7 +1040,7 @@ function renderInspector() {
   updateInspectorSection('settings-body', parts.join(''));
   updateInspectorSection('machine-spec', specBody(e.type, e.level, e.sixSigma));
   updateInspectorSection('inspect-actions', `${canUpgrade ? upgradeControls(e, def) : ''}
-    ${canBuild(game, def) ? `<button data-act="copy">${t('buildAnother')}</button>` : ''}${sellButtonHtml(e)}`);
+    ${powerButtonHtml(e)}${canBuild(game, def) ? `<button data-act="copy">${t('buildAnother')}</button>` : ''}${sellButtonHtml(e)}`);
 }
 
 function outputEditorHtml(e: Entity, compact = false): string {
@@ -1079,6 +1084,12 @@ function portGridHtml(e: Entity, room: number, max = 34): { html: string } {
 
 function rateLabel(v: number, cap: number): string {
   return v >= cap ? `${cap}${t('perMin')} (${t('fullCapacity')})` : `${v}${t('perMin')}`;
+}
+
+/** The on/off switch of a machine that has one; empty for belts, splitters, mergers and sales docks. */
+function powerButtonHtml(e: Entity): string {
+  if (!hasPowerSwitch(data, e.type)) return '';
+  return `<button data-act="power" class="power ${e.off ? 'is-off' : 'is-on'}" aria-pressed="${!e.off}" title="${esc(t('powerInfo'))}">⏻ ${t(e.off ? 'switchOn' : 'switchOff')}</button>`;
 }
 
 function sellButtonHtml(e: Entity): string {
@@ -1705,6 +1716,7 @@ function handlePanelClick(ev: MouseEvent) {
   } else if (what === 'ports-auto') act({ type: 'setPorts', x, y, ports: null });
   else if (what === 'six-sigma') act({ type: 'sixSigma', x, y });
   else if (what === 'upgrade') act({ type: 'upgrade', x, y });
+  else if (what === 'power') act({ type: 'setPower', x, y, on: e.off });
   else if (what === 'remove') {
     const asking = sellConfirm && sellConfirm.x === x && sellConfirm.y === y && performance.now() < sellConfirm.until;
     if (e.spent >= CONFIRM_SELL_AT && !asking) {
@@ -2233,10 +2245,11 @@ function drawMachine(e: Entity, bottleneckId: number | null, of?: Entity) {
   ctx.stroke();
   // Status ring.
   if (def.kind !== 'seller' && def.kind !== 'splitter' && def.kind !== 'merger') {
-    const color = { working: css('--good'), blocked: css('--bad'), starved: css('--warn'), broken: css('--muted'), idle: css('--muted'), noCash: css('--warn') }[e.status];
+    const color = { working: css('--good'), blocked: css('--bad'), starved: css('--warn'), broken: css('--muted'), idle: css('--muted'), noCash: css('--warn'), off: css('--muted') }[e.status];
     ctx.lineWidth = e.status === 'blocked' || e.status === 'broken' ? 2 : 1.5;
     ctx.strokeStyle = color;
     if (e.status === 'broken') ctx.setLineDash([5, 4]);
+    if (e.status === 'off') ctx.setLineDash([2, 3]);
     ctx.beginPath();
     ctx.roundRect(px + pad + 1.5, py + pad + 1.5, pw - 2 * pad - 3, ph - 2 * pad - 3, Math.min(7, cell * 0.18));
     ctx.stroke();
@@ -2252,7 +2265,7 @@ function drawMachine(e: Entity, bottleneckId: number | null, of?: Entity) {
     drawImage(picture, 0, 0, icon.width, icon.height);
     ctx.restore();
   } else {
-    ctx.globalAlpha = e.status === 'starved' || e.status === 'idle' ? 0.82 : 1;
+    ctx.globalAlpha = e.status === 'off' ? 0.45 : e.status === 'starved' || e.status === 'idle' ? 0.82 : 1;
     drawImage(picture, cx, cy - (e.level > 1 ? cell * 0.08 : 0), icon.width, icon.height);
     ctx.globalAlpha = 1;
   }
@@ -2282,6 +2295,23 @@ function drawMachine(e: Entity, bottleneckId: number | null, of?: Entity) {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText('!', px + pw - cell * 0.28, py + cell * 0.29);
+  }
+  // A switched-off machine shows a power badge in its corner.
+  if (e.off) {
+    const bx = px + pw - cell * 0.28, by = py + cell * 0.28, r = cell * 0.17;
+    ctx.fillStyle = '#4b5560';
+    ctx.beginPath();
+    ctx.arc(bx, by, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = Math.max(1.2, cell * 0.035);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(bx, by, r * 0.55, -Math.PI / 2 + 0.7, -Math.PI / 2 - 0.7 + Math.PI * 2);
+    ctx.moveTo(bx, by - r * 0.75);
+    ctx.lineTo(bx, by - r * 0.1);
+    ctx.stroke();
+    ctx.lineCap = 'butt';
   }
   // A freight elevator's landing shows where items come out.
   if (def.kind === 'elevator' && (of || !e.lift)) {
