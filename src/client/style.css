@@ -613,6 +613,8 @@ button.ms-chip { font: inherit; font-size: 12px; color: var(--text); cursor: poi
 .menu-masthead h1 { font-size: clamp(28px, 4vw, 38px); letter-spacing: -.045em; line-height: 1.08; }
 .menu-masthead .muted { color: #c9d7e1; margin: 4px 0 0; }
 .menu-masthead .actions { margin: 0; }
+.icon-pack-pick { display: inline-flex; align-items: center; gap: 6px; color: #c9d7e1; font-size: 14px; }
+.icon-pack-pick select { color: #fff; border: 1px solid #768590; background: #34434c; border-radius: 6px; padding: 5px 8px; font: inherit; }
 .menu-masthead button:not(.primary) { color: #fff; border-color: #768590; background: #34434c; }
 .menu-credit { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 2px 14px; margin-top: 14px; color: var(--muted); font-size: 12px; }
 .menu-credit a { color: var(--accent); padding-block: 4px; text-underline-offset: 3px; }

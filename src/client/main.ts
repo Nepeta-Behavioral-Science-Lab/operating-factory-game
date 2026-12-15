@@ -9,7 +9,7 @@ import {
 import { beltTile, beltItemPosition, cornerSide, DIAGONAL_IN, DIAGONAL_OUT, BELT_RAIL_HALF_WIDTH, BELT_PAPER_HALF_WIDTH, type BeltBends, type BeltTile, type MachineBeltCurve } from './belt-art';
 import { openCampaignDashboard, standingsFreshness } from './campaign-dashboard';
 import { FreePlayClock, decodeFreeSave } from './free-play-clock';
-import { itemIcon, itemIconHtml, machineIcon, machineIconHtml, machineIconBox } from './icons';
+import { getIconPack, iconPacks, itemIcon, itemIconHtml, machineIcon, machineIconHtml, machineIconBox, setIconPack } from './icons';
 import {
   CAMP_CODE_LENGTH, CODE_LENGTH, MAX_CAMPAIGN_PLAYERS, MAX_CAMPAIGN_TEAMS, MAX_DURATION_MIN, MAX_PLAYERS, MAX_TEAMS, MAX_TEAM_SIZE, MIN_DURATION_MIN, TICK_MS, deliveryItems, isCampaignCode, normaliseCompetitionCode, normaliseTeamCode,
   type BoardRow, type CreateRoomResponse, type DeliveryMission, type JoinResponse, type RoomInfo, type ServerMsg, type TeamInfo,
@@ -3184,6 +3184,7 @@ function showMenu() {
   openOverlay(`
     <header class="modal-head menu-masthead"><div><h1>${t('title')}</h1><p class="muted">${t('subtitle')}</p></div>
       <div class="actions">${gameShown ? `<button data-menu="resume" class="primary">${t('backToGame')} <kbd>Esc</kbd></button>` : ''}
+      ${iconPackPicker()}
       <button data-menu="lang">${getLang() === 'en' ? '中文' : 'English'}</button></div></header>
     ${gameShown ? currentGameHtml() : ''}
     <div class="mode-grid">
@@ -3202,6 +3203,14 @@ function showMenu() {
       <a href="https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game" target="_blank" rel="noopener noreferrer">${t('viewSource')}</a></footer>`);
   overlayKind = 'menu';
   void checkDashboard();
+}
+
+/** Icon mod picker in the menu masthead. It lists every installed pack, Classic first. */
+function iconPackPicker() {
+  const packs = iconPacks();
+  const lang = getLang();
+  const options = packs.map((p) => `<option value="${esc(p.id)}"${p.id === getIconPack() ? ' selected' : ''}${p.credit ? ` title="${esc(p.credit)}"` : ''}>${esc(p.name[lang])}</option>`).join('');
+  return `<label class="icon-pack-pick">${t('iconPack')} <select data-icon-pack aria-label="${esc(t('iconPack'))}">${options}</select></label>`;
 }
 
 function menuCard(mode: string, heading: string, description: string, machine: string, actions: string) {
@@ -3436,6 +3445,13 @@ overlayEl.addEventListener('input', (ev) => {
 
 overlayEl.addEventListener('change', (ev) => {
   const sel = ev.target as HTMLSelectElement;
+  if (sel.dataset.iconPack !== undefined) {
+    setIconPack(sel.value);
+    renderPalette();
+    renderPanels(true);
+    showMenu();
+    return;
+  }
   if (sel.dataset.move && hostView) {
     hostView.net.send({ t: 'move', player: sel.dataset.move, team: sel.value || null });
   }

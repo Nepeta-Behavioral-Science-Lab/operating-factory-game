@@ -1,5 +1,17 @@
 # Factory Ops changelog
 
+## v0.1.5
+
+### Players
+
+- Choose how machines and products look under **Icons** in the game menu. Besides **Classic**, three new icon packs are available: Mint Works, Orbital Arcade, and Signal Press. Your choice is kept in the browser.
+
+### Modders
+
+- Make your own icon pack from a set of drawn pictures with `npm run icons:build`. A pack may leave pictures out; the classic picture is used for each one that is missing. See `docs/icon-packs.md`.
+
+[Changes since v0.1.4](https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game/compare/v0.1.4...v0.1.5)
+
 ## v0.1.4
 
 ### Players

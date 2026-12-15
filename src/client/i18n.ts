@@ -34,6 +34,7 @@ const UI: Record<string, [string, string]> = {
   title: ['Factory Ops', '工廠營運'],
   subtitle: ['Operations management game', '作業管理遊戲'],
   viewSource: ['View source on GitHub', '在 GitHub 查看原始碼'],
+  iconPack: ['Icons', '圖示'],
   pause: ['Pause', '暫停'],
   menu: ['Menu', '選單'],
   newGame: ['New game', '新遊戲'],

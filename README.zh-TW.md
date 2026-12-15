@@ -18,10 +18,10 @@ Factory Ops 是一款適合在作業管理課堂使用的網頁遊戲。學生�
 
 ## 在自己的電腦試跑
 
-先安裝 Git 及附有 npm 的 Node.js 22.12 或更新版本。在終端機執行下列指令，下載 v0.1.4 預覽版，並依鎖定檔安裝套件。
+先安裝 Git 及附有 npm 的 Node.js 22.12 或更新版本。在終端機執行下列指令，下載 v0.1.5 預覽版，並依鎖定檔安裝套件。
 
 ```sh
-git clone --branch v0.1.4 https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game.git
+git clone --branch v0.1.5 https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game.git
 cd operating-factory-game
 npm ci
 ```

@@ -1,8 +1,83 @@
-// Approved illustrations are shipped as small external raster variants.
-// Canvas callers select a cached variant suited to the actual drawing size.
+// Icons come in packs ("icon mods"). The classic pack is the approved illustration set in
+// assets/icons; extra packs live in assets/icon-packs/<id>/ with a pack.json that names them.
+// A pack may leave icons out: any missing picture falls back to the classic one.
+// Canvas callers select a cached raster variant suited to the actual drawing size.
 type IconGroup = 'machines' | 'items';
 
+export interface IconPack {
+  id: string;
+  name: { en: string; zh: string };
+  /** Who or what drew the pack, shown in the menu. */
+  credit?: string;
+}
+
+interface PackManifest {
+  name?: { en?: string; zh?: string };
+  credit?: string;
+  order?: number;
+}
+
+export const CLASSIC_PACK = 'classic';
+const PACK_KEY = 'factory-ops-icon-pack';
+
+// File URLs, keyed "pack/group/name-size" (name includes any -horizontal/-vertical suffix).
+// `?no-inline` keeps even the smallest rasters as separate files instead of data URLs.
+const FILES = new Map<string, string>();
+const classicFiles = import.meta.glob<string>('./assets/icons/*/*.webp', { eager: true, query: '?no-inline', import: 'default' });
+for (const [path, url] of Object.entries(classicFiles)) {
+  const m = /\/icons\/(machines|items)\/([^/]+)\.webp$/.exec(path);
+  if (m) FILES.set(`${CLASSIC_PACK}/${m[1]}/${m[2]}`, url);
+}
+const packFiles = import.meta.glob<string>('./assets/icon-packs/*/*/*.webp', { eager: true, query: '?no-inline', import: 'default' });
+for (const [path, url] of Object.entries(packFiles)) {
+  const m = /\/icon-packs\/([a-z0-9-]+)\/(machines|items)\/([^/]+)\.webp$/.exec(path);
+  if (m && m[1] !== CLASSIC_PACK) FILES.set(`${m[1]}/${m[2]}/${m[3]}`, url);
+}
+const manifests = import.meta.glob<PackManifest>('./assets/icon-packs/*/pack.json', { eager: true, import: 'default' });
+
+const PACKS: IconPack[] = [{ id: CLASSIC_PACK, name: { en: 'Classic', zh: '經典' } }];
+const extra: (IconPack & { order: number })[] = [];
+for (const [path, manifest] of Object.entries(manifests)) {
+  const id = /\/icon-packs\/([a-z0-9-]+)\/pack\.json$/.exec(path)?.[1];
+  if (!id || id === CLASSIC_PACK) continue;
+  const en = manifest.name?.en ?? id;
+  extra.push({ id, name: { en, zh: manifest.name?.zh ?? en }, credit: manifest.credit, order: manifest.order ?? 0 });
+}
+extra.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+for (const { order: _order, ...pack } of extra) PACKS.push(pack);
+
+/** The icon packs players can choose from, classic first. */
+export function iconPacks(): readonly IconPack[] {
+  return PACKS;
+}
+
+function loadPack(): string {
+  try {
+    const saved = globalThis.localStorage?.getItem(PACK_KEY);
+    if (saved && PACKS.some((p) => p.id === saved)) return saved;
+  } catch {
+    /* storage unavailable */
+  }
+  return CLASSIC_PACK;
+}
+
+let activePack = loadPack();
+
+export const getIconPack = () => activePack;
+
+/** Switch to another pack. Callers re-render HTML; canvas drawing picks it up on the next frame. */
+export function setIconPack(id: string) {
+  if (!PACKS.some((p) => p.id === id)) id = CLASSIC_PACK;
+  activePack = id;
+  try {
+    globalThis.localStorage?.setItem(PACK_KEY, id);
+  } catch {
+    /* storage unavailable */
+  }
+}
+
 const MACHINES = new Set([
+
   "extractor",
   "sales_dock",
   "melter",
@@ -104,7 +179,8 @@ export function machineIconBox(w: number, h: number, cell: number, scale = w !==
 }
 
 function iconUrl(group: IconGroup, id: string, size: number): string {
-  return new URL(`./assets/icons/${group}/${id}-${size}.webp?no-inline`, import.meta.url).href;
+  const name = `${group}/${id}-${size}`;
+  return FILES.get(`${activePack}/${name}`) ?? FILES.get(`${CLASSIC_PACK}/${name}`) ?? '';
 }
 
 function rasterSize(cssSize: number, maximum: number): number {
@@ -120,7 +196,7 @@ const cache = new Map<string, HTMLImageElement>();
 
 function image(group: IconGroup, id: string, cssSize: number, maximum: number): HTMLImageElement {
   const size = rasterSize(cssSize, maximum);
-  const key = `${group}:${id}:${size}`;
+  const key = `${activePack}:${group}:${id}:${size}`;
   let img = cache.get(key);
   if (!img) {
     img = new Image();

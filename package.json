@@ -1,6 +1,6 @@
 {
   "name": "factory-ops-game",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Classroom factory idle game for operations management (working title)",
   "scripts": {
     "dev": "vite",
@@ -10,13 +10,16 @@
     "typecheck": "tsc && tsc -p server",
     "dev:server": "vite build && wrangler dev",
     "deploy": "npm run build && wrangler deploy",
-    "e2e": "playwright test"
+    "e2e": "playwright test",
+    "icons:list": "esbuild scripts/icon-pack/make-list.ts --bundle --platform=node --format=esm --log-level=warning | node --input-type=module",
+    "icons:build": "node scripts/icon-pack/build-pack.mjs"
   },
   "author": "",
   "license": "MIT AND CC-BY-NC-SA-4.0",
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261129.1",
     "@playwright/test": "^1.63.0",
+    "sharp": "0.35.5",
     "typescript": "^5.9.3",
     "vite": "^6.4.6",
     "vitest": "^5.1.2",

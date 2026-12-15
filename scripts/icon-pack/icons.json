@@ -1,0 +1,1378 @@
+[
+  {
+    "file": "machines/assembly_bench",
+    "group": "machines",
+    "id": "assembly_bench",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Assembly bench: a factory machine that turns frame, steel sheet into storage shelf; turns plank, bolt, glue into chair; turns board, frame, bolt into desk"
+  },
+  {
+    "file": "machines/board_press",
+    "group": "machines",
+    "id": "board_press",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Board press: a factory machine that turns plank, glue into board"
+  },
+  {
+    "file": "machines/board_printer",
+    "group": "machines",
+    "id": "board_printer",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Board printer: a factory machine that turns chip, copper wire, plastic casing into circuit board"
+  },
+  {
+    "file": "machines/board_printer-horizontal",
+    "group": "machines",
+    "id": "board_printer",
+    "view": "horizontal",
+    "width": 4,
+    "height": 2,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Board printer: a factory machine that turns chip, copper wire, plastic casing into circuit board. Long machine laid out left to right, footprint 4 wide by 2 tall"
+  },
+  {
+    "file": "machines/board_printer-vertical",
+    "group": "machines",
+    "id": "board_printer",
+    "view": "vertical",
+    "width": 2,
+    "height": 4,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Board printer: a factory machine that turns chip, copper wire, plastic casing into circuit board. Long machine laid out top to bottom, footprint 2 wide by 4 tall"
+  },
+  {
+    "file": "machines/bolt_header",
+    "group": "machines",
+    "id": "bolt_header",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Bolt header: a factory machine that turns steel rod into bolt"
+  },
+  {
+    "file": "machines/cell_line",
+    "group": "machines",
+    "id": "cell_line",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Cell line: a factory machine that turns lithium brine, copper wire into battery cell"
+  },
+  {
+    "file": "machines/cell_line-horizontal",
+    "group": "machines",
+    "id": "cell_line",
+    "view": "horizontal",
+    "width": 5,
+    "height": 2,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Cell line: a factory machine that turns lithium brine, copper wire into battery cell. Long machine laid out left to right, footprint 5 wide by 2 tall"
+  },
+  {
+    "file": "machines/cell_line-vertical",
+    "group": "machines",
+    "id": "cell_line",
+    "view": "vertical",
+    "width": 2,
+    "height": 5,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Cell line: a factory machine that turns lithium brine, copper wire into battery cell. Long machine laid out top to bottom, footprint 2 wide by 5 tall"
+  },
+  {
+    "file": "machines/chassis_jig",
+    "group": "machines",
+    "id": "chassis_jig",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Chassis jig: a factory machine that turns aluminium ingot, frame into chassis"
+  },
+  {
+    "file": "machines/chip_fab",
+    "group": "machines",
+    "id": "chip_fab",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Chip fab: a factory machine that turns silicon wafer, copper wire into chip"
+  },
+  {
+    "file": "machines/chip_fab-horizontal",
+    "group": "machines",
+    "id": "chip_fab",
+    "view": "horizontal",
+    "width": 4,
+    "height": 2,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Chip fab: a factory machine that turns silicon wafer, copper wire into chip. Long machine laid out left to right, footprint 4 wide by 2 tall"
+  },
+  {
+    "file": "machines/chip_fab-vertical",
+    "group": "machines",
+    "id": "chip_fab",
+    "view": "vertical",
+    "width": 2,
+    "height": 4,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Chip fab: a factory machine that turns silicon wafer, copper wire into chip. Long machine laid out top to bottom, footprint 2 wide by 4 tall"
+  },
+  {
+    "file": "machines/crystal_furnace",
+    "group": "machines",
+    "id": "crystal_furnace",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Crystal furnace: a factory machine that turns silica sand into silicon wafer"
+  },
+  {
+    "file": "machines/electronics_bench",
+    "group": "machines",
+    "id": "electronics_bench",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Electronics bench: a factory machine that turns electric motor, plastic casing, bolt into desk fan; turns circuit board, plastic casing, copper wire into radio; turns circuit board, chip, plastic casing, steel sheet into laptop"
+  },
+  {
+    "file": "machines/electronics_bench-horizontal",
+    "group": "machines",
+    "id": "electronics_bench",
+    "view": "horizontal",
+    "width": 4,
+    "height": 3,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Electronics bench: a factory machine that turns electric motor, plastic casing, bolt into desk fan; turns circuit board, plastic casing, copper wire into radio; turns circuit board, chip, plastic casing, steel sheet into laptop. Long machine laid out left to right, footprint 4 wide by 3 tall"
+  },
+  {
+    "file": "machines/electronics_bench-vertical",
+    "group": "machines",
+    "id": "electronics_bench",
+    "view": "vertical",
+    "width": 3,
+    "height": 4,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Electronics bench: a factory machine that turns electric motor, plastic casing, bolt into desk fan; turns circuit board, plastic casing, copper wire into radio; turns circuit board, chip, plastic casing, steel sheet into laptop. Long machine laid out top to bottom, footprint 3 wide by 4 tall"
+  },
+  {
+    "file": "machines/extractor",
+    "group": "machines",
+    "id": "extractor",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Extractor: a factory machine that pulls raw materials out of the ground and puts them on a conveyor"
+  },
+  {
+    "file": "machines/final_line",
+    "group": "machines",
+    "id": "final_line",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Final assembly line: a factory machine that turns battery pack, electric motor, tire, frame into e-scooter; turns servo, aluminium ingot, circuit board into robot arm; turns chassis, battery pack, electric motor, tire, servo, circuit board into e-car"
+  },
+  {
+    "file": "machines/final_line-horizontal",
+    "group": "machines",
+    "id": "final_line",
+    "view": "horizontal",
+    "width": 6,
+    "height": 3,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Final assembly line: a factory machine that turns battery pack, electric motor, tire, frame into e-scooter; turns servo, aluminium ingot, circuit board into robot arm; turns chassis, battery pack, electric motor, tire, servo, circuit board into e-car. Long machine laid out left to right, footprint 6 wide by 3 tall"
+  },
+  {
+    "file": "machines/final_line-vertical",
+    "group": "machines",
+    "id": "final_line",
+    "view": "vertical",
+    "width": 3,
+    "height": 6,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Final assembly line: a factory machine that turns battery pack, electric motor, tire, frame into e-scooter; turns servo, aluminium ingot, circuit board into robot arm; turns chassis, battery pack, electric motor, tire, servo, circuit board into e-car. Long machine laid out top to bottom, footprint 3 wide by 6 tall"
+  },
+  {
+    "file": "machines/glue_cooker",
+    "group": "machines",
+    "id": "glue_cooker",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Glue cooker: a factory machine that turns pine resin into glue"
+  },
+  {
+    "file": "machines/glue_cooker-horizontal",
+    "group": "machines",
+    "id": "glue_cooker",
+    "view": "horizontal",
+    "width": 2,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Glue cooker: a factory machine that turns pine resin into glue. Long machine laid out left to right, footprint 2 wide by 1 tall"
+  },
+  {
+    "file": "machines/glue_cooker-vertical",
+    "group": "machines",
+    "id": "glue_cooker",
+    "view": "vertical",
+    "width": 1,
+    "height": 2,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Glue cooker: a factory machine that turns pine resin into glue. Long machine laid out top to bottom, footprint 1 wide by 2 tall"
+  },
+  {
+    "file": "machines/injection_molder",
+    "group": "machines",
+    "id": "injection_molder",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Injection molder: a factory machine that turns polymer pellets into plastic casing"
+  },
+  {
+    "file": "machines/injection_molder-horizontal",
+    "group": "machines",
+    "id": "injection_molder",
+    "view": "horizontal",
+    "width": 3,
+    "height": 2,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Injection molder: a factory machine that turns polymer pellets into plastic casing. Long machine laid out left to right, footprint 3 wide by 2 tall"
+  },
+  {
+    "file": "machines/injection_molder-vertical",
+    "group": "machines",
+    "id": "injection_molder",
+    "view": "vertical",
+    "width": 2,
+    "height": 3,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Injection molder: a factory machine that turns polymer pellets into plastic casing. Long machine laid out top to bottom, footprint 2 wide by 3 tall"
+  },
+  {
+    "file": "machines/inspector",
+    "group": "machines",
+    "id": "inspector",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Inspection station: a factory machine that a quality-control station with a camera or magnifier that checks parts"
+  },
+  {
+    "file": "machines/lift_down",
+    "group": "machines",
+    "id": "lift_down",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Freight elevator (down): a factory machine that a freight elevator carrying goods down one floor"
+  },
+  {
+    "file": "machines/lift_up",
+    "group": "machines",
+    "id": "lift_up",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Freight elevator (up): a factory machine that a freight elevator carrying goods up one floor"
+  },
+  {
+    "file": "machines/melter",
+    "group": "machines",
+    "id": "melter",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Melter: a factory machine that turns steel scrap into steel billet"
+  },
+  {
+    "file": "machines/merger",
+    "group": "machines",
+    "id": "merger",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Merger: a factory machine that a conveyor junction that joins several belts into one"
+  },
+  {
+    "file": "machines/motor_winder",
+    "group": "machines",
+    "id": "motor_winder",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Motor winder: a factory machine that turns copper wire, steel rod, bolt into electric motor"
+  },
+  {
+    "file": "machines/pack_assembler",
+    "group": "machines",
+    "id": "pack_assembler",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Pack assembler: a factory machine that turns battery cell, circuit board, plastic casing into battery pack"
+  },
+  {
+    "file": "machines/pack_assembler-horizontal",
+    "group": "machines",
+    "id": "pack_assembler",
+    "view": "horizontal",
+    "width": 3,
+    "height": 2,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Pack assembler: a factory machine that turns battery cell, circuit board, plastic casing into battery pack. Long machine laid out left to right, footprint 3 wide by 2 tall"
+  },
+  {
+    "file": "machines/pack_assembler-vertical",
+    "group": "machines",
+    "id": "pack_assembler",
+    "view": "vertical",
+    "width": 2,
+    "height": 3,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Pack assembler: a factory machine that turns battery cell, circuit board, plastic casing into battery pack. Long machine laid out top to bottom, footprint 2 wide by 3 tall"
+  },
+  {
+    "file": "machines/purchasing_dock",
+    "group": "machines",
+    "id": "purchasing_dock",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Purchasing dock: a factory machine that a receiving dock where bought materials arrive in crates"
+  },
+  {
+    "file": "machines/research_lab",
+    "group": "machines",
+    "id": "research_lab",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Research lab: a factory machine that a research laboratory with test benches, flasks and a computer"
+  },
+  {
+    "file": "machines/rod_drawer",
+    "group": "machines",
+    "id": "rod_drawer",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Rod drawer: a factory machine that turns steel billet into steel rod"
+  },
+  {
+    "file": "machines/rod_drawer-horizontal",
+    "group": "machines",
+    "id": "rod_drawer",
+    "view": "horizontal",
+    "width": 3,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Rod drawer: a factory machine that turns steel billet into steel rod. Long machine laid out left to right, footprint 3 wide by 1 tall"
+  },
+  {
+    "file": "machines/rod_drawer-vertical",
+    "group": "machines",
+    "id": "rod_drawer",
+    "view": "vertical",
+    "width": 1,
+    "height": 3,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Rod drawer: a factory machine that turns steel billet into steel rod. Long machine laid out top to bottom, footprint 1 wide by 3 tall"
+  },
+  {
+    "file": "machines/roller",
+    "group": "machines",
+    "id": "roller",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Roller: a factory machine that turns steel billet into steel sheet"
+  },
+  {
+    "file": "machines/sales_dock",
+    "group": "machines",
+    "id": "sales_dock",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Sales dock: a factory machine that a loading dock where finished goods are packed and shipped to customers"
+  },
+  {
+    "file": "machines/sawmill",
+    "group": "machines",
+    "id": "sawmill",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Sawmill: a factory machine that turns timber into plank"
+  },
+  {
+    "file": "machines/sawmill-horizontal",
+    "group": "machines",
+    "id": "sawmill",
+    "view": "horizontal",
+    "width": 3,
+    "height": 2,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Sawmill: a factory machine that turns timber into plank. Long machine laid out left to right, footprint 3 wide by 2 tall"
+  },
+  {
+    "file": "machines/sawmill-vertical",
+    "group": "machines",
+    "id": "sawmill",
+    "view": "vertical",
+    "width": 2,
+    "height": 3,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Sawmill: a factory machine that turns timber into plank. Long machine laid out top to bottom, footprint 2 wide by 3 tall"
+  },
+  {
+    "file": "machines/servo_bench",
+    "group": "machines",
+    "id": "servo_bench",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Servo bench: a factory machine that turns electric motor, chip, aluminium ingot into servo"
+  },
+  {
+    "file": "machines/servo_bench-horizontal",
+    "group": "machines",
+    "id": "servo_bench",
+    "view": "horizontal",
+    "width": 3,
+    "height": 2,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Servo bench: a factory machine that turns electric motor, chip, aluminium ingot into servo. Long machine laid out left to right, footprint 3 wide by 2 tall"
+  },
+  {
+    "file": "machines/servo_bench-vertical",
+    "group": "machines",
+    "id": "servo_bench",
+    "view": "vertical",
+    "width": 2,
+    "height": 3,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Servo bench: a factory machine that turns electric motor, chip, aluminium ingot into servo. Long machine laid out top to bottom, footprint 2 wide by 3 tall"
+  },
+  {
+    "file": "machines/smelter",
+    "group": "machines",
+    "id": "smelter",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Smelter: a factory machine that turns bauxite into aluminium ingot"
+  },
+  {
+    "file": "machines/splitter",
+    "group": "machines",
+    "id": "splitter",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Splitter: a factory machine that a conveyor junction that divides one belt into several"
+  },
+  {
+    "file": "machines/tire_press",
+    "group": "machines",
+    "id": "tire_press",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Tire press: a factory machine that turns latex into tire"
+  },
+  {
+    "file": "machines/welder",
+    "group": "machines",
+    "id": "welder",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Welder: a factory machine that turns steel sheet, bolt into frame"
+  },
+  {
+    "file": "machines/welder-horizontal",
+    "group": "machines",
+    "id": "welder",
+    "view": "horizontal",
+    "width": 3,
+    "height": 2,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Welder: a factory machine that turns steel sheet, bolt into frame. Long machine laid out left to right, footprint 3 wide by 2 tall"
+  },
+  {
+    "file": "machines/welder-vertical",
+    "group": "machines",
+    "id": "welder",
+    "view": "vertical",
+    "width": 2,
+    "height": 3,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Welder: a factory machine that turns steel sheet, bolt into frame. Long machine laid out top to bottom, footprint 2 wide by 3 tall"
+  },
+  {
+    "file": "machines/wire_drawer",
+    "group": "machines",
+    "id": "wire_drawer",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Wire drawer: a factory machine that turns copper ore into copper wire"
+  },
+  {
+    "file": "machines/wire_drawer-horizontal",
+    "group": "machines",
+    "id": "wire_drawer",
+    "view": "horizontal",
+    "width": 4,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Wire drawer: a factory machine that turns copper ore into copper wire. Long machine laid out left to right, footprint 4 wide by 1 tall"
+  },
+  {
+    "file": "machines/wire_drawer-vertical",
+    "group": "machines",
+    "id": "wire_drawer",
+    "view": "vertical",
+    "width": 1,
+    "height": 4,
+    "sizes": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "subject": "Wire drawer: a factory machine that turns copper ore into copper wire. Long machine laid out top to bottom, footprint 1 wide by 4 tall"
+  },
+  {
+    "file": "items/aluminium_ingot",
+    "group": "items",
+    "id": "aluminium_ingot",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Aluminium ingot: an intermediate part, made from bauxite"
+  },
+  {
+    "file": "items/battery_cell",
+    "group": "items",
+    "id": "battery_cell",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Battery cell: an intermediate part, made from lithium brine, copper wire"
+  },
+  {
+    "file": "items/battery_pack",
+    "group": "items",
+    "id": "battery_pack",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Battery pack: an intermediate part, made from battery cell, circuit board, plastic casing"
+  },
+  {
+    "file": "items/bauxite",
+    "group": "items",
+    "id": "bauxite",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Bauxite: a raw material"
+  },
+  {
+    "file": "items/board",
+    "group": "items",
+    "id": "board",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Board: an intermediate part, made from plank, glue"
+  },
+  {
+    "file": "items/bolt",
+    "group": "items",
+    "id": "bolt",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Bolt: an intermediate part, made from steel rod"
+  },
+  {
+    "file": "items/chair",
+    "group": "items",
+    "id": "chair",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Chair: a finished product, made from plank, bolt, glue"
+  },
+  {
+    "file": "items/chassis",
+    "group": "items",
+    "id": "chassis",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Chassis: an intermediate part, made from aluminium ingot, frame"
+  },
+  {
+    "file": "items/chip",
+    "group": "items",
+    "id": "chip",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Chip: an intermediate part, made from silicon wafer, copper wire"
+  },
+  {
+    "file": "items/circuit_board",
+    "group": "items",
+    "id": "circuit_board",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Circuit board: an intermediate part, made from chip, copper wire, plastic casing"
+  },
+  {
+    "file": "items/copper_ore",
+    "group": "items",
+    "id": "copper_ore",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Copper ore: a raw material"
+  },
+  {
+    "file": "items/copper_wire",
+    "group": "items",
+    "id": "copper_wire",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Copper wire: an intermediate part, made from copper ore"
+  },
+  {
+    "file": "items/desk",
+    "group": "items",
+    "id": "desk",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Desk: a finished product, made from board, frame, bolt"
+  },
+  {
+    "file": "items/desk_fan",
+    "group": "items",
+    "id": "desk_fan",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Desk fan: a finished product, made from electric motor, plastic casing, bolt"
+  },
+  {
+    "file": "items/e_car",
+    "group": "items",
+    "id": "e_car",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "E-car: a finished product, made from chassis, battery pack, electric motor, tire, servo, circuit board"
+  },
+  {
+    "file": "items/e_scooter",
+    "group": "items",
+    "id": "e_scooter",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "E-scooter: a finished product, made from battery pack, electric motor, tire, frame"
+  },
+  {
+    "file": "items/electric_motor",
+    "group": "items",
+    "id": "electric_motor",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Electric motor: an intermediate part, made from copper wire, steel rod, bolt"
+  },
+  {
+    "file": "items/frame",
+    "group": "items",
+    "id": "frame",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Frame: an intermediate part, made from steel sheet, bolt"
+  },
+  {
+    "file": "items/glue",
+    "group": "items",
+    "id": "glue",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Glue: an intermediate part, made from pine resin"
+  },
+  {
+    "file": "items/laptop",
+    "group": "items",
+    "id": "laptop",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Laptop: a finished product, made from circuit board, chip, plastic casing, steel sheet"
+  },
+  {
+    "file": "items/latex",
+    "group": "items",
+    "id": "latex",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Latex: a raw material"
+  },
+  {
+    "file": "items/lithium_brine",
+    "group": "items",
+    "id": "lithium_brine",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Lithium brine: a raw material"
+  },
+  {
+    "file": "items/pine_resin",
+    "group": "items",
+    "id": "pine_resin",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Pine resin: a raw material"
+  },
+  {
+    "file": "items/plank",
+    "group": "items",
+    "id": "plank",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Plank: an intermediate part, made from timber"
+  },
+  {
+    "file": "items/plastic_casing",
+    "group": "items",
+    "id": "plastic_casing",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Plastic casing: an intermediate part, made from polymer pellets"
+  },
+  {
+    "file": "items/polymer_pellets",
+    "group": "items",
+    "id": "polymer_pellets",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Polymer pellets: a raw material"
+  },
+  {
+    "file": "items/radio",
+    "group": "items",
+    "id": "radio",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Radio: a finished product, made from circuit board, plastic casing, copper wire"
+  },
+  {
+    "file": "items/robot_arm",
+    "group": "items",
+    "id": "robot_arm",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Robot arm: a finished product, made from servo, aluminium ingot, circuit board"
+  },
+  {
+    "file": "items/servo",
+    "group": "items",
+    "id": "servo",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Servo: an intermediate part, made from electric motor, chip, aluminium ingot"
+  },
+  {
+    "file": "items/silica_sand",
+    "group": "items",
+    "id": "silica_sand",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Silica sand: a raw material"
+  },
+  {
+    "file": "items/silicon_wafer",
+    "group": "items",
+    "id": "silicon_wafer",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Silicon wafer: an intermediate part, made from silica sand"
+  },
+  {
+    "file": "items/steel_billet",
+    "group": "items",
+    "id": "steel_billet",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Steel billet: an intermediate part, made from steel scrap"
+  },
+  {
+    "file": "items/steel_rod",
+    "group": "items",
+    "id": "steel_rod",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Steel rod: an intermediate part, made from steel billet"
+  },
+  {
+    "file": "items/steel_scrap",
+    "group": "items",
+    "id": "steel_scrap",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Steel scrap: a raw material"
+  },
+  {
+    "file": "items/steel_sheet",
+    "group": "items",
+    "id": "steel_sheet",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Steel sheet: an intermediate part, made from steel billet"
+  },
+  {
+    "file": "items/storage_shelf",
+    "group": "items",
+    "id": "storage_shelf",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Storage shelf: a finished product, made from frame, steel sheet"
+  },
+  {
+    "file": "items/timber",
+    "group": "items",
+    "id": "timber",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Timber: a raw material"
+  },
+  {
+    "file": "items/tire",
+    "group": "items",
+    "id": "tire",
+    "view": "square",
+    "width": 1,
+    "height": 1,
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "subject": "Tire: an intermediate part, made from latex"
+  }
+]
