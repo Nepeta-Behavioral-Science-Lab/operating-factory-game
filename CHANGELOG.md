@@ -1,5 +1,32 @@
 # Factory Ops changelog
 
+## v0.1.6
+
+### Classroom competitions
+
+- Choose Guided, Standard or Examination mode. Standard lets students see their own charts and machine utilisation while they decide where to improve the line. Full analysis opens after the competition.
+- Set budgets, demand, equipment prices, reliability and a shared random seed. Rank factories by net worth, profit, throughput, quality, inventory efficiency or delivery. Delivery missions can require the final manufacturing step to happen on site.
+- Pause the entire class, review machine status, compare final results with the winning layout and export more detailed CSV records.
+
+### Factory analysis and planning
+
+- Explore throughput, work in process, lead time and profit over time. Use heatmaps to locate busy or blocked stations and replay layout decisions alongside recorded measurements.
+- Check Little’s Law with warnings for startup, mixed flows and changing conditions. Compare two separate minutes of operation, estimate payback, plan capacity and compare the cost of making or buying a part.
+- Turn on **Advanced operations** in free play or competition to manage orders, finished stock, supplier lead times, Kanban, CONWIP, staffing, electricity, emissions, preventive maintenance and changeovers.
+
+### Free play and controls
+
+- Keep three local saves. Existing saves open in slot 1. If a save cannot be read, download the original before replacing it.
+- Press **B** in free play to copy a layout. Choose a destination and confirm the purchase. New machines start empty at level 1.
+- Set a custom speed from 0.25× to 16× in practice and free play. Drag to pan while holding a machine. Move to the edge to scroll while laying belts or selecting an area to sell.
+
+### Simulation and gameplay fixes
+
+- Conveyor travel and processing timing now stay consistent across directions. Adjusted release pacing, displayed capacity, demand recovery, throughput windows and lift costs.
+- Corrected team assignment, rapid belt placement and Level 5 scoring. The lesson measures the latest 20 sheet sales, so scrap sales cannot lower the measured lead time.
+
+[Changes since v0.1.5](https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game/compare/v0.1.5...v0.1.6)
+
 ## v0.1.5
 
 ### Players

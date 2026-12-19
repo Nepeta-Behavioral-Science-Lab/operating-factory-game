@@ -159,6 +159,26 @@ describe('shared team factory', () => {
 });
 
 describe('complete teams and force start', () => {
+  it.each([false, true])('keeps everyone in the lobby when there are too few open seats (force=%s)', (force) => {
+    const r = new RoomCore(meta({ teamSize: 2, teamCount: 2 }));
+    const [a, b, c] = joinAll(r, ['Ann', 'Ben', 'Cat']);
+    r.pickTeam(a, 'T1');
+    r.pickTeam(b, 'T2');
+    r.setComplete('T1', true);
+    r.setComplete('T2', true);
+    expect(r.start(T0, force)).toMatch(/reopen/i);
+    expect(r.meta.status).toBe('lobby');
+    expect(r.states.size).toBe(0);
+    expect(r.infoFor(undefined).capacity).toBe(2);
+    expect(r.factoryOf(c)).toBeNull();
+
+    r.setComplete('T2', false);
+    expect(r.infoFor(undefined).capacity).toBe(3);
+    expect(r.start(T0, force)).toBeNull();
+    expect(r.factoryOf(c)).toBe('T2');
+    for (const id of [a, b, c]) expect(r.states.has(r.factoryOf(id)!)).toBe(true);
+  });
+
   it('a complete team takes no auto-placement, team-code joins or picks', () => {
     const r = new RoomCore(meta({ teamCount: 2 }));
     const [a, b] = joinAll(r, ['Ann', 'Ben']);

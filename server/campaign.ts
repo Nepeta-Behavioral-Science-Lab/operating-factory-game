@@ -1,7 +1,7 @@
 // One campaign owns enrollment, the official clock and standings. Each room owns its factories.
 import { DurableObject } from 'cloudflare:workers';
 import { CODE_ALPHABET, CODE_LENGTH, cancellationError, validName, type BoardRow, type JoinResponse, type RoomInfo } from '../src/shared/protocol';
-import { MAPS, boardCsv, randomId, rankBoardRows } from './room-core';
+import { MAPS, boardCsv, randomId, rankBoardRows, studentRows, setClockPaused } from './room-core';
 import type { Env, RoomSettings } from './worker';
 
 const FACTORIES_PER_ROOM = 25;
@@ -12,6 +12,8 @@ interface Heat { code: string; ready: boolean; players: number; cancelled?: bool
 interface CampaignMeta {
   code: string; title: string; hostKey: string; durationSec: number; settings: RoomSettings;
   capacity: number; seed: number; createdAt: number; startedAt: number; closingAt: number; endedAt: number;
+  pausedAt?: number;
+  clockRevision?: number;
   // Older deployments only scheduled the deadline and never distributed their final board.
   standingsScheduled?: boolean;
   pendingFinal?: number[];
@@ -39,13 +41,14 @@ function activeHeats(meta: CampaignMeta) {
 function info(m: CampaignMeta): RoomInfo {
   const s = m.settings;
   return {
-    code: m.code, title: m.title, durationSec: m.durationSec, mission: s.mission,
+    code: m.code, title: m.title, durationSec: m.durationSec, mission: s.mission, scoring: s.scoring,
     mapId: Object.keys(MAPS)[0], status: m.cancelledAt ? 'cancelled' : m.published ? 'ended' : m.startedAt ? 'running' : 'lobby',
+    pausedAt: m.cancelledAt || m.published ? undefined : m.pausedAt,
     startedAt: m.startedAt, endedAt: m.cancelledAt ?? m.endedAt, playerCount: m.admitted, capacity: m.capacity,
     cancellationPending: !!m.cancelledAt && m.heats.some(h => h.ready && !h.cancelled),
     teamSize: s.teamSize, teamCount: s.teamCount, lobbyPick: s.lobbyPick, startTier: s.startTier, maxTier: s.maxTier,
     expansion: s.expansion, expansionLayout: s.expansion ? s.layout : undefined, defectRate: s.defectRate,
-    creditLimit: s.creditLimit ?? 0,
+    assistance: s.assistance ?? 'standard', creditLimit: s.creditLimit ?? 0, scenario: s.scenario,
   };
 }
 
@@ -72,7 +75,7 @@ export class Campaign extends DurableObject<Env> {
     for (let i = 0; i < factories; i += FACTORIES_PER_ROOM) heats.push({ code: roomCode(heats), ready: false, players: 0 });
     const meta: CampaignMeta = {
       code, title, hostKey: randomId(24), durationSec, settings, capacity: Math.min(capacity, factories * settings.teamSize),
-      seed: crypto.getRandomValues(new Uint32Array(1))[0], createdAt: Date.now(), startedAt: 0, closingAt: 0, endedAt: 0,
+      seed: settings.scenario?.seed ?? crypto.getRandomValues(new Uint32Array(1))[0], createdAt: Date.now(), startedAt: 0, closingAt: 0, endedAt: 0,
       published: false, occupancy: Array(factories).fill(0), heats, admitted: 0,
     };
     this.kv.put('meta', meta);
@@ -116,7 +119,7 @@ export class Campaign extends DurableObject<Env> {
         if (existing.name !== name || existing.requestedTeam !== requestedTeam) throw new ApiError('Join request already used.', 409);
         return existing;
       }
-      if (m.closingAt || (m.startedAt && Date.now() >= m.startedAt + m.durationSec * 1000)) throw new ApiError('This campaign has ended.', 409);
+      if (m.closingAt || (m.startedAt && m.pausedAt === undefined && Date.now() >= m.startedAt + m.durationSec * 1000)) throw new ApiError('This campaign has ended.', 409);
       if (requestedTeam !== null && (m.settings.teamSize === 1 || !m.settings.lobbyPick || requestedTeam > m.occupancy.length)) {
         throw new ApiError('Team number unavailable.', 400);
       }
@@ -190,9 +193,9 @@ export class Campaign extends DurableObject<Env> {
   }
 
   private async syncClock(i: number, code: string, m: CampaignMeta) {
-    const epoch = `${m.startedAt}/${m.endedAt}`;
+    const epoch = `${m.startedAt}/${m.endedAt}/${m.clockRevision ?? 0}`;
     if (this.synced.get(i) === epoch || !m.startedAt || this.meta().cancelledAt) return;
-    await this.room(code).campaignClock(m.code, m.startedAt, m.endedAt);
+    await this.room(code).campaignClock(m.code, m.startedAt, m.endedAt, m.pausedAt, m.clockRevision);
     this.synced.set(i, epoch);
   }
   private advance() {
@@ -203,7 +206,7 @@ export class Campaign extends DurableObject<Env> {
     const m = this.meta();
     if (!m.startedAt || m.published || m.cancelledAt) return;
     const deadline = m.startedAt + m.durationSec * 1000;
-    if (Date.now() >= deadline && !m.closingAt) { m.closingAt = deadline; this.kv.put('meta', m); }
+    if (m.pausedAt === undefined && Date.now() >= deadline && !m.closingAt) { m.closingAt = deadline; this.kv.put('meta', m); }
     const active = activeHeats(m);
     await Promise.all(active.map(async i => this.syncClock(i, await this.ensureHeat(i), m)));
     const closing = this.meta();
@@ -239,10 +242,10 @@ export class Campaign extends DurableObject<Env> {
     }
     const now = Date.now();
     const deadline = m.startedAt + m.durationSec * 1000;
-    const cutoff = m.closingAt || (m.startedAt && now >= deadline ? deadline : 0);
+    const cutoff = m.closingAt || (m.startedAt && m.pausedAt === undefined && now >= deadline ? deadline : 0);
     // The dashboard and the alarm share one sample per clock interval.
     const interval = cutoff ? 0 : Math.floor((now - m.startedAt) / REFRESH_MS);
-    const epoch = `${m.startedAt}/${cutoff}/${interval}`;
+    const epoch = `${m.startedAt}/${cutoff}/${interval}/${m.clockRevision ?? 0}`;
     if (this.refresh?.epoch === epoch) return this.refresh.board;
     const promise = this.readBoard();
     const cached = { epoch, board: promise };
@@ -271,13 +274,16 @@ export class Campaign extends DurableObject<Env> {
       await this.syncClock(i, code, m);
       const rows = await this.room(code).campaignBoard(m.code);
       return rows.map(row => {
+        // A heat can reach its deadline before all other heats report a final result.
+        if (!m.endedAt) delete row.winnerLayout;
         if (row.teamNo === undefined) return { ...row, id: `${code}:${row.id}` };
         const teamNo = i * FACTORIES_PER_ROOM + row.teamNo;
         return { ...row, teamNo, name: `Team ${teamNo}`, id: `T${teamNo}` };
       });
     }));
     // A host can end the contest while a live score RPC is outstanding.
-    if (!m.closingAt && this.meta().closingAt) return this.readBoard();
+    const latest = this.meta();
+    if ((!m.closingAt && latest.closingAt) || m.clockRevision !== latest.clockRevision) return this.readBoard();
     if (m.endedAt && !m.published) {
       this.ctx.storage.transactionSync(() => {
         const current = this.meta();
@@ -288,17 +294,17 @@ export class Campaign extends DurableObject<Env> {
         this.kv.put('meta', current);
       });
     }
-    const rows = rankBoardRows(chunks.flat(), m.settings.mission);
+    const rows = rankBoardRows(chunks.flat(), m.settings.mission, m.settings.scoring);
     return { rows, byHeat: new Map(active.map((heat, j) => [heat, chunks[j]])), asOf, final: Boolean(m.endedAt) };
   }
 
   private async pushStandings(board: Standing) {
     const m = this.meta();
     if (m.cancelledAt || (!board.final && m.closingAt)) return;
-    const top = board.rows.slice(0, 10);
+    const top = studentRows(board.rows.slice(0, 10), board.final);
     const targets = board.final ? m.pendingFinal ?? [] : [...board.byHeat.keys()];
     const deliveries = await Promise.allSettled(targets.map(i => this.room(m.heats[i].code).campaignStandings({
-      code: m.code, asOf: board.asOf, final: board.final, top, total: board.rows.length, own: board.byHeat.get(i)!,
+      code: m.code, asOf: board.asOf, final: board.final, top, total: board.rows.length, own: studentRows(board.byHeat.get(i)!, board.final),
     })));
     if (board.final && targets.length) {
       // Retry only unacknowledged rooms, including after coordinator eviction.
@@ -373,7 +379,9 @@ export class Campaign extends DurableObject<Env> {
           const enrollments = room.status === 'lobby' ? this.lobbyRoster() : undefined;
           return json({ room, rows, total: rows.length, final, enrollments, asOf, serverTime: Date.now() });
         }
-        return json({ rows: rows.slice(0, 10), you: rows.find(r => r.id === player!.factory), total: rows.length, final, asOf });
+        const own = rows.find(r => r.id === player!.factory);
+        const top = studentRows(rows.slice(0, 10), final);
+        return json({ rows: top, you: own && studentRows([own], final)[0], total: rows.length, final, asOf });
       }
       if (!host) throw new ApiError('Host key required.', 403);
       if (path === 'cancel' && req.method === 'POST') return await this.cancel(req);
@@ -389,10 +397,24 @@ export class Campaign extends DurableObject<Env> {
         await this.advance();
         return json({ room: info(this.meta()) });
       }
+      if ((path === 'pause' || path === 'resume') && req.method === 'POST') {
+        const now = Date.now();
+        if (!m.startedAt || m.closingAt) throw new ApiError('The competition is not running.', 409);
+        if (m.pausedAt === undefined && now >= m.startedAt + m.durationSec * 1000) throw new ApiError('Time is up.', 409);
+        if ((m.pausedAt !== undefined) !== (path === 'pause')) {
+          setClockPaused(m, path === 'pause', now);
+          m.clockRevision = (m.clockRevision ?? 0) + 1;
+          this.kv.put('meta', m);
+        }
+        // Persist first so an interrupted fan-out can be retried by the next alarm.
+        await this.ctx.storage.setAlarm(now);
+        await this.pushStandings(await this.board());
+        return json({ room: info(this.meta()) });
+      }
       if (path === 'end' && req.method === 'POST') {
         if (!m.startedAt) throw new ApiError('Start the competition first.', 409);
         if (!m.closingAt) {
-          m.closingAt = Math.min(Date.now(), m.startedAt + m.durationSec * 1000);
+          m.closingAt = Math.min(m.pausedAt ?? Date.now(), m.startedAt + m.durationSec * 1000);
           this.kv.put('meta', m);
         }
         if (!m.published) await this.ctx.storage.setAlarm(Date.now() + REFRESH_MS);
@@ -424,7 +446,7 @@ export class Campaign extends DurableObject<Env> {
     const deadline = m.startedAt + m.durationSec * 1000;
     const now = Date.now();
     const next = now + REFRESH_MS - (now - m.startedAt) % REFRESH_MS;
-    await this.ctx.storage.setAlarm(now >= deadline || m.closingAt ? now + REFRESH_MS : Math.min(next, deadline));
+    await this.ctx.storage.setAlarm(m.pausedAt !== undefined || now >= deadline || m.closingAt ? now + REFRESH_MS : Math.min(next, deadline));
     await this.pushStandings(await this.board());
   }
 }

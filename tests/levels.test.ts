@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_DATA as data, LEVELS, applyAction, beltPath, createLevelGame, goalStatus, newProgress, run, step,
-  updateLevel, validateMap, type Action, type GameState, type LevelDef, type LevelProgress,
+  getEntity, kpis, productionRates, stepMany, updateLevel, validateMap, type Action, type GameState, type LevelDef, type LevelProgress,
 } from '../src/engine';
 
 function level(id: string): LevelDef {
@@ -73,7 +73,10 @@ describe('practice path', () => {
     ]);
     expect(p.done).toBe(true);
     expect(p.stars).toBe(3);
-    expect(goalStatus(state, data, lesson)[0].value).toBe('28.0 / ≥28 /min');
+    // 15 sheets in the last 300 completed ticks, including the first tick of the window.
+    const sheets = state.stats.recentSales.filter(sale => sale.item === 'steel_sheet' && sale.tick >= state.tick - 30 * data.tickRate);
+    expect(sheets).toHaveLength(15);
+    expect(goalStatus(state, data, lesson)[0].value).toBe('30.0 / ≥28 /min');
   });
 
   it('level 3: upgrades alone cannot reach the target within the budget', () => {
@@ -119,8 +122,43 @@ describe('practice path', () => {
     expect(p.stars).toBeGreaterThanOrEqual(2);
   });
 
+  it('level 4: at roller capacity the measured flow matches travel, processing and Little’s Law', () => {
+    const s = createLevelGame(level('crowded-belts'), data);
+    const roller = getEntity(s, 13, 2)!;
+    const rates = productionRates(s, data, roller.type, roller.level, data.recipes[roller.recipe!]);
+    expect(rates).toMatchObject({ seconds: 2, gross: 30 });
+    apply(s, [{ type: 'setRate', x: 1, y: 2, perMin: 30 }]);
+    stepMany(s, data, 1800);
+    const k = kpis(s, data);
+    expect(k.throughputPerMin).toBe(30);
+    expect(k.avgLeadSec).toBe(11 * 0.5 + 2);
+    expect(k.wipAvg).toBeCloseTo(k.throughputPerMin * k.avgLeadSec / 60, 8);
+    expect(k.bottleneckId).toBe(roller.id);
+    expect(play(level('crowded-belts'), [{ type: 'setRate', x: 1, y: 2, perMin: 30 }]).p.done).toBe(true);
+    // Overfeeding builds queues but cannot increase steady output.
+    const full = createLevelGame(level('crowded-belts'), data);
+    stepMany(full, data, 1800);
+    const congested = kpis(full, data);
+    expect(congested.throughputPerMin).toBe(k.throughputPerMin);
+    expect(congested.wipAvg).toBeGreaterThan(k.wipAvg);
+    expect(congested.avgLeadSec).toBeGreaterThan(k.avgLeadSec);
+  });
+
   it('level 5: a release limit alone cannot fix a scattered layout', () => {
     expect(play(level('rearrange-floor'), [{ type: 'setRate', x: 1, y: 1, perMin: 40 }]).p.failed).toBe(true);
+  });
+
+  it('level 5: direct sales of scrap cannot lower sheet lead time or win the lesson', () => {
+    const lesson = level('rearrange-floor');
+    const { state, p } = play(lesson, [
+      { type: 'place', machine: 'sales_dock', x: 1, y: 3, dir: 0 },
+      { type: 'setPorts', x: 1, y: 1, ports: 17 },
+      { type: 'setRate', x: 1, y: 1, perMin: 80 },
+    ]);
+    expect(state.stats.sold.steel_scrap).toBeGreaterThan(20);
+    expect(state.stats.sold.steel_sheet).toBeGreaterThan(10);
+    expect(p.failed).toBe(true);
+    expect(parseFloat(goalStatus(state, data, lesson)[1].value)).toBeGreaterThan(12);
   });
 
   it('level 5: the scattered layout fails, a compact layout wins with few conveyors', () => {

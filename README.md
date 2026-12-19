@@ -8,7 +8,7 @@ Factory Ops is a browser game for teaching operations management. Students lay o
 | --- | --- | --- |
 | Practice path | Work through seven guided challenges, from finding a bottleneck to shipping defect-free goods. Instructors can preview all levels by adding `?all` to the game URL. | Browser |
 | Free play | Build a factory at your own pace. Progress is saved in the browser. Use **Export save** to move a factory to another device. | Browser |
-| Competition | Host a timed room for individuals or teams. Rank factories by net worth or give them a delivery target. Share a join code or QR code and export the results as CSV. Large-event campaigns combine standings across rooms. | Cloudflare Worker and Durable Objects |
+| Competition | Host a timed room for individuals or teams. Rank factories by net worth, profit, throughput, quality, inventory efficiency or delivery performance. Share a join code or QR code and export the results as CSV. Large-event campaigns combine standings across rooms. | Cloudflare Worker and Durable Objects |
 
 The main menu opens separate screens for joining, hosting, and practice. On the host dashboard, **Cancel competition** closes the old join code and discards the standings. Cancelling removes the QR code and room number from the dashboard. The menu enables **Open dashboard** only for a saved competition that still exists and has not been cancelled. After Start, the host must type the full competition code. **Edit settings and create replacement** copies the settings into a new setup with a new join code.
 
@@ -16,12 +16,22 @@ In Free Play and Competition, **Start tier** sets the starting cash and research
 
 For lesson planning, the [production capacity table](docs/120226-v03-production-capacity.md) gives gross output and expected good units per minute for each machine and upgrade level.
 
+## Classroom tools in this checkout
+
+For a layout challenge, start with **Standard**. Students can inspect machine states, utilisation, queues and their own trends. They must decide what to change. **Examination** also removes historical charts and computed utilisation, leaving observed times. **Guided** adds station navigation, heatmaps, a Little’s Law check, capacity and unit-cost planning, upgrade previews and comparisons. The full analysis opens for debriefing after a competition. Instructors can pause all factories, review the final winning layout and export results.
+
+In **Custom scenario**, set the budget, demand, machine prices, reliability and a common seed. A manufacturing-only mission counts a unit when it is sold after its last processing step in that factory. Inspecting a purchased product does not make it locally produced. Quality and inventory efficiency require ten good sales of locally finished products. The host setup shows each ranking rule.
+
+**Advanced operations** is optional in free play and competition. Open **Operations** to choose how to fill orders, hold finished goods, limit releases with Kanban and CONWIP, select suppliers, assign operators and schedule preventive maintenance. Orders and full-price demand change every game minute. Inventory and lead time run from release or receipt to sale. Supplier transit reserves release capacity. Wages and electricity are included in running cost.
+
+Free play offers three local save slots. Existing saves open in slot 1. To reuse a layout, press **B**, drag across machines, click the destination and confirm the purchase. Copies start empty at level 1. Practice and free play also accept custom speeds from 0.25× to 16×. Press Space to pause or resume.
+
 ## Run a release locally
 
-Install Git and Node.js 22.12 or later with npm. From a terminal, download the v0.1.5 preview and install its pinned dependencies.
+Install Git and Node.js 22.12 or later with npm. From a terminal, download the v0.1.6 preview and install its pinned dependencies.
 
 ```sh
-git clone --branch v0.1.5 https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game.git
+git clone --branch v0.1.6 https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game.git
 cd operating-factory-game
 npm ci
 ```

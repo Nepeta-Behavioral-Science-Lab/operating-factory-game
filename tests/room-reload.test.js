@@ -38,6 +38,67 @@ async function join(room, name, team) {
   return (await res.json()).playerId;
 }
 
+describe('instructor pause', () => {
+  it('keeps a stopped factory unchanged through reload and restores the exact remaining time', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(1_000_000);
+      const ctx = context();
+      const room = new Room(ctx);
+      await room.init('TEAM22', 'Class', 600, { expansion: false });
+      const id = await join(room, 'Sam');
+      const host = { deserializeAttachment: () => ({ role: 'host' }) };
+      const messages = [];
+      const player = { deserializeAttachment: () => ({ role: 'player', id }), send: s => messages.push(JSON.parse(s)) };
+      ctx.getWebSockets = role => role === 'player' ? [player] : [];
+      await room.webSocketMessage(host, '{"t":"start"}');
+      const place = { type: 'place', machine: 'extractor', x: 1, y: 2, dir: 0 };
+      await room.webSocketMessage(player, JSON.stringify({ t: 'act', seq: 1, action: place, tick: 0 }));
+      expect(messages.at(-1)).toMatchObject({ t: 'ack', ok: true });
+      vi.setSystemTime(1_010_045);
+      await room.webSocketMessage(host, '{"t":"pause"}');
+      expect(messages).toContainEqual(expect.objectContaining({ t: 'room', room: expect.objectContaining({ pausedAt: 1_010_045 }) }));
+      const snapshot = await ctx.storage.get('s:' + id);
+      expect(JSON.parse(snapshot).tick).toBe(100);
+      vi.setSystemTime(2_010_045);
+      const restored = new Room(ctx);
+      await restored.webSocketMessage(player, '{"t":"resume"}');
+      await restored.webSocketMessage(player, JSON.stringify({ t: 'act', seq: 2, action: { ...place, x: 3 }, tick: 101 }));
+      expect(messages.at(-1)).toMatchObject({ t: 'ack', ok: false, error: 'The competition is paused.' });
+      await restored.alarm();
+      await restored.webSocketMessage(player, '{"t":"sync"}');
+      expect(JSON.parse(messages.at(-1).state)).toEqual(JSON.parse(snapshot));
+      const late = await join(restored, 'Jo');
+      expect(JSON.parse(await ctx.storage.get('s:' + late)).tick).toBe(100);
+      await restored.webSocketMessage(host, '{"t":"pause"}');
+      await restored.webSocketMessage(host, '{"t":"resume"}');
+      expect((await ctx.storage.get('meta')).startedAt).toBe(2_000_000);
+      vi.setSystemTime(2_599_999);
+      await restored.alarm();
+      expect((await ctx.storage.get('meta')).status).toBe('running');
+      vi.setSystemTime(2_600_000);
+      await restored.alarm();
+      expect((await ctx.storage.get('meta')).status).toBe('ended');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('starts a late heat at the paused tick and ignores stale clock messages', async () => {
+    const ctx = context();
+    const room = new Room(ctx);
+    const code = 'CABCDEF';
+    const now = Date.now();
+    await room.campaignInit('TEAM22', code, 'Class', 600, {}, 123);
+    const { playerId } = await room.campaignJoin(code, 'first', 'Sam', null);
+    await room.campaignClock(code, now - 700_000, 0, now - 695_000, 1);
+    expect(JSON.parse(await ctx.storage.get('s:' + playerId)).tick).toBe(50);
+    const restored = new Room(ctx);
+    await restored.campaignClock(code, now - 5000, 0, undefined, 2);
+    await restored.campaignClock(code, now - 700_000, 0, now - 695_000, 1);
+    expect((await ctx.storage.get('meta')).pausedAt).toBeUndefined();
+    expect((await ctx.storage.get('meta')).startedAt).toBe(now - 5000);
+  });
+});
+
 describe('room roster after reload', () => {
   it.each(['student leaves', 'host moves student'])('%s reopens the empty team', async event => {
     const ctx = context();
@@ -128,7 +189,11 @@ describe('host mission setup', () => {
     const create = mission => worker.fetch(new Request('https://room.test/api/rooms', {
       method: 'POST', body: JSON.stringify({ title: 'Steel order', durationMin: 20, mission }),
     }), env);
-    for (const mission of [null, {}, { item: 'unknown', quantity: 100 }, { item: 'steel_sheet', quantity: 0 },
+    expect((await worker.fetch(new Request('https://room.test/api/rooms', {
+      method: 'POST', body: JSON.stringify({ durationMin: 20, scoring: 'unknown' }),
+    }), env)).status).toBe(400);
+    for (const mission of [null, {}, { item: 'steel_scrap', quantity: 1, manufacturedOnly: true },
+      { item: 'steel_sheet', quantity: 1, manufacturedOnly: 'true' }, { item: 'unknown', quantity: 100 }, { item: 'steel_sheet', quantity: 0 },
       { item: 'steel_sheet', quantity: 0.5 }, { item: 'steel_sheet', quantity: '100' }]) {
       expect((await create(mission)).status).toBe(400);
     }
@@ -142,6 +207,27 @@ describe('host mission setup', () => {
   });
 });
 
+
+describe('host scenario setup', () => {
+  it.each(['rooms', 'campaigns'])('rejects invalid settings before allocation and forwards valid overrides for %s', async route => {
+    const init = vi.fn(async () => ({ code: 'test', hostKey: 'test-key' }));
+    const namespace = { idFromName: code => code, get: vi.fn(() => ({ init })) };
+    const env = { ROOM: namespace, CAMPAIGN: namespace };
+    const create = scenario => worker.fetch(new Request('https://room.test/api/' + route, {
+      method: 'POST', body: JSON.stringify({ title: 'Custom', durationMin: 20, scenario }),
+    }), env);
+    for (const invalid of [null, [], { seed: -1 }, { seed: 2 ** 32 }, { startCash: 0 }, { startCash: '500' },
+      { demand: { unknown: 1 } }, { demand: { steel_sheet: 0.1 } }, { demand: { constructor: 1 } },
+      { machineCosts: { roller: -1 } }, { machineCosts: [] }, { mtbfSec: 5 }, { repairSec: 6 },
+      { mtbfSec: 1, repairSec: 0 }, { unexpected: true }]) {
+      expect((await create(invalid)).status).toBe(400);
+    }
+    expect(init).not.toHaveBeenCalled();
+    const scenario = { seed: 0, startCash: 900, demand: { steel_sheet: 0 }, machineCosts: { roller: 222 } };
+    expect((await create(scenario)).status).toBe(200);
+    expect(init.mock.calls[0][3].scenario).toEqual(scenario);
+  });
+});
 
 describe('host tier setup', () => {
   it.each(['rooms', 'campaigns'])('validates and forwards the tier range for %s', async route => {
@@ -325,7 +411,10 @@ describe('campaign room checkpoints', () => {
       expect((await ctx.storage.get('meta')).status).toBe('running');
       await resumed.campaignClock(code, start, end);
       expect((await ctx.storage.get('meta')).status).toBe('ended');
-      expect(await new Room(ctx).campaignBoard(code)).toEqual(rows);
+      const final = await new Room(ctx).campaignBoard(code);
+      expect(rows.every(row => !row.winnerLayout)).toBe(true);
+      expect(final[0].winnerLayout.stations.map(e => e.type)).toEqual(['extractor', 'melter', 'roller', 'sales_dock']);
+      expect(final.map(({ winnerLayout, ...result }) => result)).toEqual(rows);
     } finally {
       vi.useRealTimers();
     }

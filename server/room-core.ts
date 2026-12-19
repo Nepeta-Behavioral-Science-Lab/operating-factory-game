@@ -16,7 +16,7 @@ import {
 } from '../src/engine';
 import type { MapDef } from '../src/engine/map';
 import {
-  CODE_ALPHABET, MAX_PLAYERS, TEAM_CODE_LENGTH, TICK_MS, normaliseTeamCode, validName,
+  missionDelivered, MIN_GOOD_SALES, CODE_ALPHABET, MAX_PLAYERS, TEAM_CODE_LENGTH, TICK_MS, normaliseTeamCode, validName,
   type BoardRow, type DeliveryMission, type RoomInfo, type RoomStatus, type TeamInfo,
 } from '../src/shared/protocol';
 
@@ -24,6 +24,8 @@ const data = DEFAULT_DATA;
 export const MAPS: Record<string, MapDef> = { [STARTER_MAP.id]: STARTER_MAP };
 
 export interface RoomMeta {
+  scenario?: RoomInfo['scenario'];
+  assistance?: RoomInfo['assistance'];
   campaignCode?: string;
   teamOffset?: number;
   /** An early end fences actions here until all heats agree on the common cutoff. */
@@ -34,9 +36,12 @@ export interface RoomMeta {
   mapId: string;
   durationSec: number;
   mission?: DeliveryMission;
+  scoring?: RoomInfo['scoring'];
   status: RoomStatus;
   createdAt: number;
   startedAt: number;
+  pausedAt?: number;
+  clockRevision?: number;
   endedAt: number;
   seed: number;
   /** Players per team; 1 (or missing, in rooms made before teams) is a solo competition. */
@@ -103,6 +108,15 @@ function compareMission(a: NonNullable<BoardRow['mission']>, b: NonNullable<Boar
   if (a.finishTick === null) return b.finishTick === null ? b.delivered - a.delivered : 1;
   if (b.finishTick === null) return -1;
   return a.finishTick - b.finishTick;
+}
+
+/** Preserve the partial tick too. Duplicate commands must not change elapsed time. */
+export function setClockPaused(clock: { startedAt: number; pausedAt?: number }, paused: boolean, now: number) {
+  if (paused) clock.pausedAt ??= now;
+  else if (clock.pausedAt !== undefined) {
+    clock.startedAt += Math.max(0, now - clock.pausedAt);
+    delete clock.pausedAt;
+  }
 }
 
 export class RoomCore {
@@ -226,6 +240,7 @@ export class RoomCore {
 
   /** The room tick for a wall-clock time, from 0 at the start to the end of the competition. */
   clockTick(now: number): number {
+    if (this.meta.pausedAt !== undefined) now = Math.min(now, this.meta.pausedAt);
     if (this.meta.frozenAt !== undefined) now = Math.min(now, this.meta.frozenAt);
     if (this.meta.status === 'lobby') return 0;
     if (this.meta.status === 'cancelled') return this.meta.startedAt ? Math.max(0, this.endTick()) : 0;
@@ -246,8 +261,11 @@ export class RoomCore {
       status: m.status,
       mapId: m.mapId,
       durationSec: m.durationSec,
+      assistance: m.assistance ?? 'standard',
       ...(m.mission && { mission: m.mission }),
+      ...(m.scoring && { scoring: m.scoring }),
       startedAt: m.startedAt,
+      pausedAt: m.status === 'running' ? m.pausedAt : undefined,
       endedAt: m.endedAt,
       playerCount: this.players.size,
       teamSize: this.teamSize,
@@ -259,6 +277,7 @@ export class RoomCore {
       expansionLayout: this.meta.expansion === true ? this.layout : undefined,
       defectRate: this.meta.defectRate ?? 0,
       creditLimit: this.meta.creditLimit ?? 0,
+      scenario: m.scenario,
       players: forHost
         ? [...this.players.values()].map((p) => ({ id: p.id, name: p.name, online: online.has(p.id), team: p.team ?? null }))
         : undefined,
@@ -277,7 +296,10 @@ export class RoomCore {
       complete: t.complete === true,
       members: this.members(t.id).map((id) => ({ id, name: this.players.get(id)!.name })),
     }));
-    if (forPlayer === undefined && this.meta.status === 'lobby') info.notReady = this.notReady();
+    if (forPlayer === undefined && this.meta.status === 'lobby') {
+      info.capacity = this.capacity;
+      info.notReady = this.notReady();
+    }
     if (forPlayer !== undefined) info.yourTeam = mine;
     return info;
   }
@@ -381,13 +403,24 @@ export class RoomCore {
 
   private newFactory(id: string, now: number) {
     const map = withExpansion(MAPS[this.meta.mapId], this.layout);
-    const s = createGame(map, this.meta.seed, {
+    const scenario = this.meta.scenario;
+    const s = createGame(map, scenario?.seed ?? this.meta.seed, {
+      ...(scenario?.advanced && { advanced: true }),
       openMap: this.meta.expansion !== true,
       defectRate: this.meta.defectRate ?? 0,
       creditLimit: this.meta.creditLimit ?? 0,
       maxTier: this.meta.maxTier,
     });
     startAtTier(s, data, this.meta.startTier ?? 1);
+    if (scenario?.startCash !== undefined) s.cash = scenario.startCash;
+    if (scenario?.demand) s.rules.demand = { ...scenario.demand };
+    if (scenario?.machineCosts) s.rules.machineCosts = { ...scenario.machineCosts };
+    if (scenario?.mtbfSec && scenario.repairSec) {
+      const { mtbfSec, repairSec } = scenario;
+      s.rules.breakdowns = Object.fromEntries(Object.values(data.machines)
+        .filter(machine => machine.kind === 'converter')
+        .map(machine => [machine.id, { mtbfSec, repairSec }]));
+    }
     // A late joiner starts with an empty factory at the current room time.
     s.tick = this.clockTick(now);
     this.states.set(id, s);
@@ -401,6 +434,8 @@ export class RoomCore {
   start(now: number, force = false): string | null {
     if (this.meta.status !== 'lobby') return 'The competition has already started.';
     if (this.teamMode) {
+      // Teams can close after players join. Even a forced start must seat everyone.
+      if (this.players.size > this.capacity) return 'Reopen a team so every player has a seat.';
       if (!force && this.notReady().length) return 'Some teams are not complete yet.';
       this.balance();
       this.meta.status = 'running';
@@ -417,18 +452,27 @@ export class RoomCore {
     return null;
   }
 
+  setPaused(paused: boolean, now: number): string | null {
+    if (this.meta.status !== 'running') return 'The competition is not running.';
+    if (this.timeUp(now)) return 'Time is up.';
+    setClockPaused(this.meta, paused, now);
+    this.advanceAll(now, 0);
+    return null;
+  }
+
   /** Simulate one factory up to a tick (never past the end of the competition). */
   advance(id: string, tick: number) {
     if (this.meta.status === 'cancelled') return;
     const s = this.states.get(id);
     if (!s) return;
-    const limit = this.meta.status === 'ended' ? this.endTick() : this.durationTicks;
+    const limit = this.meta.status === 'ended' ? this.endTick()
+      : this.meta.pausedAt === undefined ? this.durationTicks : this.clockTick(this.meta.pausedAt);
     const target = Math.min(tick, limit);
     if (s.tick >= target) return;
     const mission = this.meta.mission;
     while (s.tick < target) {
       step(s, data);
-      if (mission && s.missionFinishTick === undefined && (s.stats.sold[mission.item] ?? 0) >= mission.quantity) {
+      if (mission && s.missionFinishTick === undefined && missionDelivered(s.stats, mission) >= mission.quantity) {
         // step() increments the factory tick after processing deliveries. This is elapsed room time.
         s.missionFinishTick = s.tick;
       }
@@ -437,7 +481,7 @@ export class RoomCore {
   }
 
   advanceAll(now: number, lag = BOARD_LAG_TICKS) {
-    const t = Math.max(0, this.clockTick(now) - (this.meta.status === 'running' ? lag : 0));
+    const t = Math.max(0, this.clockTick(now) - (this.meta.status === 'running' && this.meta.pausedAt === undefined ? lag : 0));
     for (const id of this.states.keys()) this.advance(id, t);
   }
 
@@ -450,6 +494,7 @@ export class RoomCore {
     const id = this.factoryOf(playerId) ?? '';
     const s = this.states.get(id);
     if (this.meta.status !== 'running' || !s) return { ok: false, error: 'The competition is not running.', tick: s?.tick ?? 0 };
+    if (this.meta.pausedAt !== undefined) return { ok: false, error: 'The competition is paused.', tick: s.tick };
     const clock = this.clockTick(now);
     if (clock >= this.durationTicks) return { ok: false, error: 'Time is up.', tick: s.tick };
     // Mission races timestamp builds on receipt, including after a factory was idle.
@@ -470,6 +515,8 @@ export class RoomCore {
   end(now: number) {
     if (this.meta.status === 'ended' || this.meta.status === 'cancelled') return;
     if (this.meta.status === 'lobby') this.meta.startedAt = now;
+    if (this.meta.frozenAt === undefined) now = this.meta.pausedAt ?? now;
+    delete this.meta.pausedAt;
     this.meta.status = 'ended';
     this.meta.endedAt = Math.min(now, this.meta.startedAt + this.meta.durationSec * 1000);
     const t = this.endTick();
@@ -478,7 +525,7 @@ export class RoomCore {
 
   /** True once the clock has passed the competition's length. */
   timeUp(now: number): boolean {
-    return this.meta.status === 'running' && now - this.meta.startedAt >= this.meta.durationSec * 1000;
+    return this.meta.status === 'running' && this.meta.pausedAt === undefined && now - this.meta.startedAt >= this.meta.durationSec * 1000;
   }
 
   leaderboard(): BoardRow[] {
@@ -490,17 +537,30 @@ export class RoomCore {
       const k = kpis(s, data);
       let equipment = 0;
       let machines = 0;
+      const condition = { working: 0, blocked: 0, starved: 0, broken: 0, noCash: 0 };
       for (const key in s.entities) {
         equipment += s.entities[key].spent;
-        if (s.entities[key].type !== 'conveyor') machines++;
+        const { type, status } = s.entities[key];
+        if (type === 'conveyor') continue;
+        machines++;
+        if (status === 'working' || status === 'blocked' || status === 'starved' || status === 'broken' || status === 'noCash') {
+          condition[status]++;
+        }
       }
       const worth = {
         cash: s.cash,
         equipment: equipment * data.refundRate,
         land: s.zones.reduce((total, zone) => total + zone.paid, 0),
       };
+      const { materialCost, purchaseCost, runningCost, holdingCost, returnsCost, buildCost, made, defectsMade, scrapped, exits } = s.stats;
       rows.push({
         id,
+        costs: { materialCost, purchaseCost, runningCost, holdingCost, returnsCost, buildCost, made, defectsMade, scrapped, exits,
+          ...(s.rules.advanced && {
+            wages: s.stats.wageCost ?? 0, electricity: s.stats.energyCost ?? 0,
+            kWh: s.stats.energyKWh ?? 0, kgCO2: s.stats.emissionsKg ?? 0,
+            stock: s.market?.stock.length ?? 0, ordersCompleted: s.market?.completed ?? 0, ordersMissed: s.market?.missed ?? 0,
+          }) },
         name: team ? `Team ${team.no}` : p!.name,
         ...(team ? { teamNo: team.no, members: this.members(id).map((m) => this.players.get(m)!.name) } : {}),
         rank: 0,
@@ -509,10 +569,11 @@ export class RoomCore {
         worth,
         ...(this.meta.mission && {
           mission: {
-            delivered: Math.min(s.stats.sold[this.meta.mission.item] ?? 0, this.meta.mission.quantity),
+            delivered: Math.min(missionDelivered(s.stats, this.meta.mission), this.meta.mission.quantity),
             finishTick: s.missionFinishTick ?? null,
           },
         }),
+        ...(!this.meta.mission && competitionScore(this.meta.scoring, s, k.profit)),
         revenue: Math.round(k.revenue),
         profit: Math.round(k.profit),
         throughputPerMin: Math.round(k.throughputPerMin * 10) / 10,
@@ -521,19 +582,61 @@ export class RoomCore {
         machines,
         defectsReturned: s.stats.defectsShipped,
         defectsCaught: s.stats.defectsCaught,
+        condition,
+        goodSold: Object.values(s.stats.sold).reduce((n, count) => n + count, 0),
       });
     }
-    return rankBoardRows(rows, this.meta.mission);
+    rankBoardRows(rows, this.meta.mission, this.meta.scoring);
+    if (this.meta.status === 'ended' && rows[0]?.rank === 1) {
+      const winner = this.states.get(rows[0].id)!;
+      rows[0].winnerLayout = {
+        floors: winner.floors,
+        stations: Object.values(winner.entities).map(({type,x,y,dir,level,recipe}) => ({type,x,y,dir,level,recipe})),
+      };
+    }
+    return rows;
   }
 }
 
-/** Score from official elapsed ticks or net worth, independent of which heat reported first. */
-export function rankBoardRows(rows: BoardRow[], mission?: DeliveryMission): BoardRow[] {
-  const score = (a: BoardRow, b: BoardRow) => mission && a.mission && b.mission
-    ? compareMission(a.mission, b.mission) : b.netWorth - a.netWorth;
+/** Use the full round, so a last-minute burst or emptying buffers cannot erase prior performance. */
+function competitionScore(mode: RoomMeta['scoring'], state: GameState, profit: number): Partial<BoardRow> {
+  if (!mode || mode === 'worth') return {};
+  if (mode === 'profit') return { score: Math.round(profit) };
+  const stats = state.stats;
+  const good = Object.values(stats.manufacturedSold ?? {}).reduce((sum, count) => sum + count, 0);
+  const perMinute = 60 * data.tickRate;
+  let score: number | null = null;
+  if (mode === 'throughput') score = state.tick ? good * perMinute / state.tick : 0;
+  else if (good >= MIN_GOOD_SALES) {
+    if (mode === 'quality') score = 100 * good / (good + (stats.manufacturedReturns ?? 0));
+    else if (stats.wipIntegral > 0) score = good * perMinute / stats.wipIntegral;
+  }
+  return { manufacturedSold: good, score: score === null ? null : Math.round(score * 1000) / 1000 };
+}
+
+/** The coordinator repeats the same comparison across all heats. */
+export function rankBoardRows(rows: BoardRow[], mission?: DeliveryMission, mode: RoomMeta['scoring'] = 'worth'): BoardRow[] {
+  const unqualified = (r: BoardRow) => !mission && (mode === 'quality' || mode === 'efficiency') && r.score == null;
+  const score = (a: BoardRow, b: BoardRow) => {
+    if (mission && a.mission && b.mission) return compareMission(a.mission, b.mission);
+    if (mode === 'worth') return b.netWorth - a.netWorth;
+    if (mode === 'profit') return b.profit - a.profit;
+    return Number(unqualified(a)) - Number(unqualified(b)) || (b.score ?? 0) - (a.score ?? 0)
+      || (b.manufacturedSold ?? 0) - (a.manufacturedSold ?? 0);
+  };
   rows.sort((a, b) => score(a, b) || (mission ? 0 : b.revenue - a.revenue) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-  rows.forEach((r, i) => { r.rank = i > 0 && score(r, rows[i - 1]) === 0 ? rows[i - 1].rank : i + 1; });
+  rows.forEach((r, i) => { r.rank = unqualified(r) ? 0 : i > 0 && score(r, rows[i - 1]) === 0 ? rows[i - 1].rank : i + 1; });
   return rows;
+}
+
+/** Strip instructor-only details before sending any live standings to students. */
+export function studentRows(rows: BoardRow[], final: boolean): BoardRow[] {
+  if (final) return rows;
+  return rows.map(({ condition, goodSold, ...visible }) => {
+    if ('costs' in visible) delete visible.costs;
+    if ('winnerLayout' in visible) delete visible.winnerLayout;
+    return visible;
+  });
 }
 
 /** Results as CSV for the instructor's records. */
@@ -541,7 +644,7 @@ export function resultsCsv(core: RoomCore, rows: BoardRow[]): string {
   return boardCsv(core.meta, rows);
 }
 
-export function boardCsv(meta: Pick<RoomMeta, 'title' | 'code' | 'durationSec' | 'teamSize' | 'mission' | 'defectRate'>, rows: BoardRow[]): string {
+export function boardCsv(meta: Pick<RoomMeta, 'title' | 'code' | 'durationSec' | 'teamSize' | 'mission' | 'scoring' | 'defectRate'>, rows: BoardRow[]): string {
   const teamMode = (meta.teamSize ?? 1) > 1;
   const esc = (v: string | number) => {
     let s = String(v);
@@ -551,15 +654,31 @@ export function boardCsv(meta: Pick<RoomMeta, 'title' | 'code' | 'durationSec' |
     return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
   const head = ['rank', 'name', 'net_worth', 'revenue', 'profit', 'throughput_per_min', 'wip', 'avg_lead_time_sec', 'machines', 'defects_returned', 'defects_caught'];
+  head.push('cash', 'equipment_resale', 'land', 'raw_materials', 'purchases', 'running', 'holding', 'returns', 'net_construction', 'made', 'defects_made', 'scrapped', 'good_sold');
+  const advanced = rows.some(r=>r.costs?.stock !== undefined);
+  if (advanced) head[head.indexOf('wip')] = 'on_site_inventory';
+  if (advanced) head.push('wages_in_running','power_in_running','kwh','kg_co2e','finished_stock','orders_met','orders_missed');
   const mission = meta.mission;
   if (mission) head.push('mission_item', 'mission_target', 'delivered', 'finish_seconds');
+  if (mission?.manufacturedOnly) head.push('manufactured_only');
+  const custom = !mission && meta.scoring && meta.scoring !== 'worth';
+  if (custom) head.push('scoring', 'score', 'manufactured_good_sales');
   if (teamMode) head.push('members');
   const lines = rows.map((r) => {
-    const cells: (string | number)[] = [r.rank, r.name, r.netWorth, r.revenue, r.profit, r.throughputPerMin, r.wip, r.leadSec, r.machines, r.defectsReturned, r.defectsCaught];
+    const cells: (string | number)[] = [r.rank || '', r.name, r.netWorth, r.revenue, r.profit, r.throughputPerMin, r.wip, r.throughputPerMin ? r.leadSec : '', r.machines, r.defectsReturned, r.defectsCaught];
+    const c = r.costs;
+    const amount = (v?: number) => v == null ? '' : Number(v.toFixed(2));
+    cells.push(amount(r.worth?.cash), amount(r.worth?.equipment), amount(r.worth?.land),
+      amount(c?.materialCost), amount(c?.purchaseCost), amount(c?.runningCost), amount(c?.holdingCost),
+      amount(c?.returnsCost), amount(c?.buildCost), c?.made ?? '', c?.defectsMade ?? '', c?.scrapped ?? '', c?.exits ?? '');
+    if (advanced) cells.push(amount(c?.wages), amount(c?.electricity), amount(c?.kWh), amount(c?.kgCO2),
+      c?.stock ?? '', c?.ordersCompleted ?? '', c?.ordersMissed ?? '');
     if (mission && r.mission) {
       const { delivered, finishTick } = r.mission;
       cells.push(mission.item, mission.quantity, delivered, finishTick === null ? '' : (finishTick * TICK_MS) / 1000);
     }
+    if (mission?.manufacturedOnly) cells.push('yes');
+    if (custom) cells.push(meta.scoring!, r.score ?? '', r.manufacturedSold ?? '');
     if (teamMode) cells.push((r.members ?? []).join('; '));
     return cells.map(esc).join(',');
   });

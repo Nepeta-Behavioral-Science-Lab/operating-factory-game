@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_DATA, applyAction, canBuild, createGame, deserialize, getEntity, kpis, marketQuote, milestoneProgress, serialize, step, stepMany, type MapDef } from '../src/engine';
+import { DEFAULT_DATA, applyAction, canBuild, createGame, deserialize, getEntity, kpis, marketQuote, milestoneProgress, salesRate, serialize, step, stepMany, type MapDef } from '../src/engine';
 
 const data = DEFAULT_DATA;
 const map = (cash: number): MapDef => ({
@@ -52,6 +52,39 @@ describe('raw material cost', () => {
 });
 
 describe('market demand', () => {
+  it('prices a sale exactly one minute later at full price and discounts another in the same tick', () => {
+    const s = createGame(map(1000), 1, { demand: { steel_billet: 1 } });
+    const item = 'steel_billet';
+    for (const y of [1, 4]) {
+      expect(applyAction(s, data, { type: 'place', machine: 'conveyor', x: 1, y, dir: 0 }).ok).toBe(true);
+      expect(applyAction(s, data, { type: 'place', machine: 'sales_dock', x: 2, y, dir: 0 }).ok).toBe(true);
+    }
+    const ready = (y: number) => {
+      getEntity(s, 1, y)!.belt = { item, birth: s.tick, progress: data.beltTicks };
+    };
+    ready(1);
+    stepMany(s, data, 60 * data.tickRate - 1);
+    expect(marketQuote(s, data, item).nextPrice).toBe(1.2);
+    step(s, data);
+    expect(marketQuote(s, data, item)).toMatchObject({ nextPrice: 4, fullSales: 1 });
+    ready(1);
+    ready(4);
+    step(s, data);
+    expect(s.stats.recentSales.map(sale => sale.full)).toEqual([true, false]);
+    expect(s.stats.revenue).toBeCloseTo(9.2);
+  });
+
+  it('counts the oldest completed tick in both throughput windows', () => {
+    const s = createGame(map(1000));
+    s.tick = 619;
+    for (let tick = 19; tick < s.tick; tick += 10) s.stats.recentSales.push({ tick, item: 'steel_scrap' });
+    expect(salesRate(s, data, 60)).toBe(60);
+    expect(salesRate(s, data, 30, 'steel_scrap')).toBe(60);
+    step(s, data);
+    expect(salesRate(s, data, 60)).toBe(59);
+    expect(salesRate(s, data, 30, 'steel_scrap')).toBe(58);
+  });
+
   it('quotes exactly what the next good unit earns across docks and after demand recovers', () => {
     const s = createGame(map(1000), 1, { demand: { steel_billet: 1 } });
     for (const y of [2, 5]) {
@@ -96,8 +129,7 @@ describe('market demand', () => {
     stepMany(s, data, 3000);
     const sold = s.stats.sold.steel_billet ?? 0;
     expect(sold).toBeGreaterThan(100);
-    // Most billets sell at the full $4; only the ones above 30 in a minute get the lower price.
-    expect(s.stats.revenue).toBeGreaterThan(sold * 4 * 0.9);
+    expect(s.stats.revenue).toBe(sold * 4);
     expect(kpis(s, data).operatingProfit).toBeGreaterThan(0);
   });
 });

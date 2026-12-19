@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  DEFAULT_DATA, STARTER_MAP, applyAction, checksum, createGame, dimsOf, entityFront, getEntity, kpis, stepMany, validateMap,
+  DEFAULT_DATA, DX, DY, STARTER_MAP, applyAction, checksum, createGame, dimsOf, entityFront, getEntity, kpis, stepMany, validateMap,
   type Action, type GameData, type GameState, type MapDef,
 } from '../src/engine';
 
@@ -74,6 +74,63 @@ describe('actions', () => {
 });
 
 describe('simulation', () => {
+  it('includes every good sale in the minute even at more than 100 sales/min', () => {
+    const s = createGame(STARTER_MAP);
+    s.tick = 600;
+    for (let tick = 0; tick < 600; tick += 5) {
+      s.stats.recentSales.push({ tick, item: 'steel_scrap', leadTicks: tick < 100 ? 35 : 5 });
+    }
+    s.stats.recentLead = Array(100).fill(5);
+    expect(kpis(s, data)).toMatchObject({ throughputPerMin: 120, avgLeadSec: 1 });
+  });
+
+  it('uses the same 60 seconds for average WIP, good sales and lead time after a line drains', () => {
+    const s = createGame(STARTER_MAP);
+    run(s, data, sheetLine());
+    stepMany(s, data, 1800);
+    expect(kpis(s, data).avgLeadSec).toBeGreaterThan(0);
+    run(s, data, [{ type: 'setPower', x: 1, y: 2, on: false }]);
+    stepMany(s, data, 1800);
+    expect(kpis(s, data)).toMatchObject({ throughputPerMin: 0, avgLeadSec: 0 });
+    // An unmatched leftover piece of scrap may still be held.
+    expect(kpis(s, data).wipAvg).toBe(kpis(s, data).wip);
+  });
+
+  it.each([0, 1, 2, 3] as const)('gives an adjacent roller the full 3 seconds in direction %i', dir => {
+    const map: MapDef = {
+      id: 'direct', name: 'Direct', width: 12, height: 12, startCash: 5000, blocked: [],
+      deposits: [5, 6].flatMap(x => [5, 6].map(y => ({ x, y, item: 'steel_billet' }))),
+    };
+    const s = createGame(map);
+    const at = (n: number) => ({ x: 5 + n * DX[dir], y: 5 + n * DY[dir] });
+    run(s, data, [
+      { type: 'place', machine: 'extractor', ...at(0), dir },
+      { type: 'setRate', ...at(0), perMin: 10 },
+      { type: 'place', machine: 'roller', ...at(2), dir },
+      { type: 'place', machine: 'sales_dock', ...at(4), dir },
+    ]);
+    stepMany(s, data, 1800);
+    expect(s.stats.exits).toBe(29);
+    expect(new Set(s.stats.recentLead)).toEqual(new Set([30]));
+  });
+
+  it.each([0, 1, 2, 3] as const)('moves a full belt one tile per cycle in direction %i', dir => {
+    const map: MapDef = {
+      id: 'mirror', name: 'Mirror', width: 24, height: 24, startCash: 5000, blocked: [],
+      deposits: [11, 12].flatMap(x => [11, 12].map(y => ({ x, y, item: 'steel_scrap' }))),
+    };
+    const s = createGame(map);
+    run(s, data, [{ type: 'place', machine: 'extractor', x: 11, y: 11, dir }]);
+    const front = entityFront(data, getEntity(s, 11, 11)!);
+    const cell = (n: number) => ({ x: front.x + n * DX[dir], y: front.y + n * DY[dir] });
+    for (let n = 0; n < 8; n++) run(s, data, [{ type: 'place', machine: 'conveyor', ...cell(n), dir }]);
+    const end = cell(8);
+    run(s, data, [{ type: 'place', machine: 'sales_dock', x: end.x - Number(dir === 2), y: end.y - Number(dir === 3), dir }]);
+    stepMany(s, data, 60 * data.tickRate);
+    expect(s.stats.exits).toBe(112);
+    expect(new Set(s.stats.recentLead)).toEqual(new Set([8 * data.beltTicks]));
+  });
+
   it('is deterministic', () => {
     const a = createGame(STARTER_MAP, 42);
     const b = createGame(STARTER_MAP, 42);

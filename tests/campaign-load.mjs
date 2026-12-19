@@ -1,5 +1,5 @@
 // Opt-in black-box test for a local Wrangler server with disposable --persist-to storage.
-// node tests/campaign-load.mjs [port=8794] [factories=125] [team|solo]. Requires Node 22.4+ with native WebSocket.
+// node tests/campaign-load.mjs [port=8794] [factories=125] [team|solo] [advanced]. Requires Node 22.4+ with native WebSocket.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -9,6 +9,7 @@ const factoryCount = Number(process.argv[3] ?? 125);
 const competition = process.argv[4] ?? 'team';
 assert(['team', 'solo'].includes(competition), 'Expected team or solo');
 const solo = competition === 'solo';
+const advanced = process.argv[5] === 'advanced';
 assert(Number.isInteger(port) && port > 0 && port < 65536, 'Expected a local port');
 assert(Number.isInteger(factoryCount) && factoryCount >= 2 && factoryCount <= (solo ? 500 : 125), 'Invalid factory count');
 const base = 'http://127.0.0.1:' + port;
@@ -72,6 +73,11 @@ async function connect(player) {
         assert(!('own' in message), 'The heat-wide private rows must stay on the server');
         assert(!player.board?.final || message.final, 'A live board replaced the final result');
         assert(message.serverTime >= (player.board?.serverTime ?? 0));
+        if (!message.final) {
+          for (const row of [...message.rows, message.you]) {
+            assert(!row.winnerLayout && !row.costs && !row.condition, 'Live instructor details reached a student');
+          }
+        }
         player.board = message;
       } catch (error) { socketError = error; }
     }
@@ -111,7 +117,9 @@ function verifyStandings(rows) {
 async function run() {
   const { code, hostKey } = await request('/api/campaigns', {
     title: 'Local campaign QA', capacity: players.length, teamCount: solo ? 0 : factoryCount, teamSize,
-    durationMin: 10, expansion: false, defectRate: 0, startTier: 1, mission: { item: 'steel_sheet', quantity: 1 },
+    durationMin: 10, expansion: false, defectRate: 0, startTier: 1,
+    mission: { item: 'steel_sheet', quantity: 1, ...(advanced && { manufacturedOnly: true }) },
+    ...(advanced && { assistance: 'exam', scenario: { advanced, seed: 17, startCash: 2000, mtbfSec: 86400, repairSec: 5 } }),
   });
   const api = '/api/campaigns/' + code;
   const hostQuery = new URLSearchParams({ key: hostKey });
@@ -152,6 +160,28 @@ async function run() {
     assert(active.every(p => p.acks.get(index + 1).ok), 'Rejected placement for ' + machine);
   }
   progress((factoryCount * 4 - 1) + ' acknowledged machine placements');
+  if (advanced) {
+    const originalStart = leads[0].room.startedAt;
+    await request(api + '/pause?' + hostQuery, {});
+    await until(() => players.every(p => p.room?.pausedAt), Boolean, 'every room paused');
+    assert.equal(new Set(players.map(p=>p.room.pausedAt)).size, 1);
+    const sendPolicy = seq => {
+      for (const p of leads) p.socket.send(JSON.stringify({
+        t: 'act', seq, tick: 0, action: { type: 'setFulfillment', policy: 'orders' },
+      }));
+    };
+    sendPolicy(5);
+    await until(() => leads.every(p => p.acks.has(5)), Boolean, 'pause rejection');
+    assert(leads.every(p => !p.acks.get(5).ok && /paused/.test(p.acks.get(5).error)));
+    await delay(350);
+    await request(api + '/resume?' + hostQuery, {});
+    await until(() => players.every(p => p.room && !p.room.pausedAt), Boolean, 'every room resumed');
+    assert(players.every(p => p.room.startedAt >= originalStart + 300 && p.room.assistance === 'exam'));
+    sendPolicy(6);
+    await until(() => leads.every(p => p.acks.has(6)), Boolean, 'resumed policies');
+    assert(leads.every(p => p.acks.get(6).ok));
+    progress('synchronized pause, action rejection, resume and advanced order policy verified');
+  }
   const last = leads.at(-1);
   // The global board must refresh while the host dashboard is closed.
   await until(() => players.every(p => p.board && (p.factoryId === last.factoryId || p.board.you.mission?.finishTick != null)),
@@ -182,7 +212,12 @@ async function run() {
   assert.equal(disconnected.length, 0, disconnected.length + ' participant sockets closed before collecting results');
   const csv = await request(api + '/results.csv?' + hostQuery, undefined, 'text');
   const [, header, ...records] = csv.trimEnd().split(/\r?\n/);
+  assert.equal(final.rows[0].winnerLayout.stations.length, 4);
   const cols = header.split(',');
+  if (advanced) {
+    assert(cols.includes('wages_in_running') && cols.includes('orders_met'));
+    assert(final.rows.every(row=>row.costs.wages > 0));
+  }
   assert.equal(records.length, factoryCount);
   records.forEach((record, i) => {
     const fields = record.split(','); // test names and titles contain no commas

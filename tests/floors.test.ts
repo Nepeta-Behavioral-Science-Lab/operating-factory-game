@@ -22,6 +22,25 @@ function run(s: GameState, d: GameData, acts: Action[]) {
 }
 
 describe('floors', () => {
+  it('bills an elevator for travel only, including after a blocked landing clears', () => {
+    const s = createGame(map, 1, { openFloors: true });
+    run(s, data, [{ type: 'place', machine: 'lift_up', x: 3, y: 1, dir: 0 }]);
+    const lift = getEntity(s, 3, 1)!;
+    lift.belt = { item: 'steel_scrap', progress: 0, birth: 0 };
+    stepMany(s, data, data.liftTicks);
+    expect(lift.belt?.progress).toBe(data.liftTicks);
+    const travelCost = data.machines.lift_up.runCostPerMin * data.liftTicks / (60 * data.tickRate);
+    expect(s.stats.runningCost).toBeCloseTo(travelCost, 8);
+    stepMany(s, data, 60 * data.tickRate);
+    expect(s.stats.runningCost).toBeCloseTo(travelCost, 8);
+    expect(s.stats.holdingCost).toBeGreaterThan(0);
+    run(s, data, [{ type: 'place', machine: 'sales_dock', x: 4, y: 8, dir: 0 }]);
+    stepMany(s, data, 1);
+    expect(lift.belt).toBeNull();
+    expect(s.stats.sold.steel_scrap).toBe(1);
+    expect(s.stats.runningCost).toBeCloseTo(travelCost, 8);
+  });
+
   it('stacks floors in one grid with a void row between them', () => {
     const s = createGame(map);
     expect(s.floors).toEqual([{ id: 1, y0: 0, width: 12, height: 6 }, { id: 2, y0: 7, width: 10, height: 5 }]);

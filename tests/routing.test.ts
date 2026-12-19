@@ -143,6 +143,20 @@ const FRONT: [number, number][] = [[6, 1], [7, 1], [8, 1]];
 const RIGHT: [number, number][] = [[5, 2], [5, 3], [5, 4]];
 
 describe('splitter', () => {
+  it.each([0, 2] as const)('takes one routing hop per tick in direction %i', dir => {
+    const dx = dir === 0 ? 1 : -1;
+    const s = game([
+      { type: 'place', machine: 'splitter', x: 8, y: 5, dir },
+      { type: 'place', machine: 'merger', x: 8 + dx, y: 5, dir },
+      belt(8 + 2 * dx, 5, dir),
+    ]);
+    getEntity(s, 8, 5)!.outBuf.push({ item: 'steel_scrap', birth: 0 });
+    stepMany(s, data, 1);
+    expect(beltItem(s, 8 + 2 * dx, 5)).toBeNull();
+    stepMany(s, data, 1);
+    expect(getEntity(s, 8 + 2 * dx, 5)!.belt).toEqual({ item: 'steel_scrap', birth: 0, progress: 0 });
+  });
+
   it('even: shares items between the outputs in turn', () => {
     const s = splitterLayout();
     stepMany(s, data, 150);

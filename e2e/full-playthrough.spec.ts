@@ -325,7 +325,9 @@ async function scanEnglish(r: Run, where: string) {
         else if (n.nodeType === Node.ELEMENT_NODE) walk(n as Element);
       }
       const title = el.getAttribute('title');
-      if (title) out.push(title);
+      // The icon pack's attribution is a proper name in both languages.
+      const credit = title === 'Gemini · Nano Banana 3' && el.matches('select[data-icon-pack] > option');
+      if (title && !credit) out.push(title);
     };
     walk(document.body);
     return out;

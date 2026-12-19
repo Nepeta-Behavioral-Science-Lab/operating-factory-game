@@ -2,7 +2,7 @@
 // Shared by both sides so that a change shows up as a type error in each.
 
 import { DEFAULT_DATA } from '../engine/data';
-import type { Action } from '../engine/engine';
+import type { Action, Stats } from '../engine/engine';
 import type { ExpansionLayout } from '../engine/expansion';
 
 export type RoomStatus = 'lobby' | 'running' | 'ended' | 'cancelled';
@@ -12,14 +12,23 @@ export function cancellationError(code: string, started: boolean, confirmation: 
   return confirmation === true ? null : 'Confirm cancellation of this competition.';
 }
 
+export const SCORING_MODES = ['worth', 'profit', 'throughput', 'quality', 'efficiency'] as const;
+export type Scoring = typeof SCORING_MODES[number];
+export const MIN_GOOD_SALES = 10;
+
 /** Omitted in open-factory competitions, including rooms created by older hosts. */
 export interface DeliveryMission {
   item: string;
   quantity: number;
+  manufacturedOnly?: boolean;
 }
 
-export function deliveryItems(maxTier = Infinity): string[] {
-  return Object.values(DEFAULT_DATA.items).filter((item) => (item.tier ?? 1) <= maxTier).map((item) => item.id);
+export function missionDelivered(stats: Stats, mission: DeliveryMission): number {
+  return (mission.manufacturedOnly ? stats.manufacturedSold : stats.sold)?.[mission.item] ?? 0;
+}
+
+export function deliveryItems(maxTier = Infinity, manufacturedOnly = false): string[] {
+  return Object.values(DEFAULT_DATA.items).filter((item) => (item.tier ?? 1) <= maxTier && (!manufacturedOnly || item.kind !== 'raw')).map((item) => item.id);
 }
 
 export function deliveryMissionError(value: unknown): string | null {
@@ -27,13 +36,67 @@ export function deliveryMissionError(value: unknown): string | null {
   if (!value || typeof value !== 'object' || !('item' in value) || typeof value.item !== 'string' || !deliveryItems().includes(value.item)) {
     return 'Choose a valid mission item.';
   }
+  if ('manufacturedOnly' in value) {
+    if (typeof value.manufacturedOnly !== 'boolean') return 'Invalid manufacturing requirement.';
+    if (value.manufacturedOnly && DEFAULT_DATA.items[value.item].kind === 'raw') return 'Choose a manufactured mission item.';
+  }
   if (!('quantity' in value) || typeof value.quantity !== 'number' || !Number.isSafeInteger(value.quantity) || value.quantity < 1) {
     return 'Delivery quantity must be a positive whole number.';
   }
   return null;
 }
 
+export type Assistance = 'guided' | 'standard' | 'exam';
+
+export function assistanceFor(room: Pick<RoomInfo, 'status' | 'assistance'> | null): Assistance {
+  return room?.status === 'ended' ? 'guided' : room?.assistance ?? 'standard';
+}
+
+/** Sparse overrides. Omitted settings use the normal map, tier and catalog defaults. */
+export interface Scenario {
+  advanced?: boolean;
+  startCash?: number;
+  seed?: number;
+  demand?: Record<string, number>;
+  machineCosts?: Record<string, number>;
+  /** All processing machines. Advanced mode supplies defaults if both are omitted. */
+  mtbfSec?: number;
+  repairSec?: number;
+}
+
+export const SCENARIO_LIMITS = { startCash: 1_000_000_000, seed: 0xffffffff, demand: 100_000, machineCosts: 1_000_000, seconds: 86_400 };
+
+export function scenarioError(value: unknown): string | null {
+  if (value === undefined) return null;
+  const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+  const integer = (v: unknown, min: number, max: number) => typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
+  const limits = SCENARIO_LIMITS;
+  if (!record(value) || Object.keys(value).some(k => !['advanced','startCash','seed','demand','machineCosts','mtbfSec','repairSec'].includes(k))) {
+    return 'Invalid scenario settings.';
+  }
+  if (value.advanced !== undefined && typeof value.advanced !== 'boolean') return 'Invalid advanced mode.';
+  if (value.startCash !== undefined && !integer(value.startCash, 1, limits.startCash)) return 'Invalid starting budget.';
+  if (value.seed !== undefined && !integer(value.seed, 0, limits.seed)) return 'Invalid scenario seed.';
+  if (value.mtbfSec !== undefined || value.repairSec !== undefined) {
+    if (!integer(value.mtbfSec, 1, limits.seconds) || !integer(value.repairSec, 1, limits.seconds)) {
+      return 'Enter both MTBF and repair time in whole seconds.';
+    }
+  }
+  for (const key of ['demand', 'machineCosts'] as const) {
+    const overrides = value[key];
+    const catalog = key === 'demand' ? DEFAULT_DATA.items : DEFAULT_DATA.machines;
+    if (overrides !== undefined && (!record(overrides) || Object.entries(overrides).some(([id, v]) =>
+      !Object.hasOwn(catalog, id) || !integer(v, key === 'demand' ? 0 : 1, limits[key])))) {
+      return key === 'demand' ? 'Invalid market demand.' : 'Invalid machine price.';
+    }
+  }
+  return null;
+}
+
 export interface RoomInfo {
+  scoring?: Scoring;
+  scenario?: Scenario;
+  assistance?: Assistance;
   campaignCode?: string;
   campaignBoardPush?: boolean;
   capacity?: number;
@@ -45,7 +108,9 @@ export interface RoomInfo {
   mapId: string;
   durationSec: number;
   /** Server time (ms) when the competition started, or 0. */
+  /** Effective start, shifted forward by the length of each completed pause. */
   startedAt: number;
+  pausedAt?: number;
   endedAt: number;
   playerCount: number;
   /** Players per team; 1 means a solo competition (every player has a factory of their own). */
@@ -90,6 +155,19 @@ export interface TeamInfo {
 }
 
 export interface BoardRow {
+  /** Final, read-only floor plan for the leading factory in a room. */
+  winnerLayout?: {
+    floors: import('../engine/engine').FloorState[];
+    stations: Pick<import('../engine/engine').Entity, 'type'|'x'|'y'|'dir'|'level'|'recipe'>[];
+  };
+  costs?: Pick<import('../engine/engine').Stats, 'materialCost'|'purchaseCost'|'runningCost'|'holdingCost'|'returnsCost'|'buildCost'|'made'|'defectsMade'|'scrapped'|'exits'> & {
+    wages?: number; electricity?: number; kWh?: number; kgCO2?: number;
+    stock?: number; ordersCompleted?: number; ordersMissed?: number;
+  };
+  /** Good sales of units whose final processing step took place here. */
+  manufacturedSold?: number;
+  /** Selected non-default score. Null means unqualified and rank zero. */
+  score?: number | null;
   /** Authoritative deliveries and first completion time in ticks since room start. */
   mission?: { delivered: number; finishTick: number | null };
   /** Factory id: the team id in a team competition, the player id in a solo one. */
@@ -114,6 +192,9 @@ export interface BoardRow {
   /** Defective units returned by customers, and defective units removed by inspection stations. */
   defectsReturned: number;
   defectsCaught: number;
+  /** Host dashboard and final debrief only. Aggregate counts exclude conveyors. */
+  condition?: { working: number; blocked: number; starved: number; broken: number; noCash: number };
+  goodSold?: number;
 }
 
 /** Coordinator update for one room. Only top and the authenticated factory's row reach a student. */
@@ -140,6 +221,7 @@ export type ClientMsg =
   | { t: 'start'; force?: boolean }
   /** Player: mark their own team complete or open again. Host: the same for any team. */
   | { t: 'teamComplete'; complete: boolean; team?: string }
+  | { t: 'pause' | 'resume' }
   | { t: 'end' }
   /** Player, in the lobby: join a team (null leaves it). Only when the host allows it. */
   | { t: 'pickTeam'; team: string | null }
@@ -150,6 +232,9 @@ export type ClientMsg =
   | { t: 'ping' };
 
 export interface CreateRoomRequest {
+  scoring?: Scoring;
+  scenario?: Scenario;
+  assistance?: Assistance;
   capacity?: number;
   mission?: DeliveryMission;
   title: string;

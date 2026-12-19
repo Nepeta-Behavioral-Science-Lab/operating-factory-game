@@ -32,9 +32,9 @@ function room() {
       if (!roster.has(id)) roster.set(id, { playerId: 'p' + roster.size, token: crypto.randomUUID(), name, team });
       return roster.get(id);
     }),
-    async campaignClock(_code, start, end) {
+    async campaignClock(_code, start, end, pausedAt) {
       if (!roster.size) throw new Error('Cannot start an empty competition.');
-      this.startedAt = start; this.endedAt = end;
+      this.startedAt = start; this.endedAt = end; this.pausedAt = pausedAt;
     },
     async campaignFreeze(_code, requested) { return requested + this.freezeSkew; },
     campaignCancel: vi.fn(async function (_, at) { this.cancelledAt = at; }),
@@ -77,6 +77,38 @@ const row = (teamNo, finishTick, delivered = 5) => ({
 });
 
 describe('campaign enrollment and standings', () => {
+  it('pauses all heats including late arrivals and excludes pauses from the final elapsed time', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(1_000_000);
+      const c = await fixture();
+      await c.join('A', 'T1');
+      expect((await c.host('pause', {})).status).toBe(409);
+      await c.host('start', {});
+      vi.setSystemTime(1_010_050);
+      expect((await c.call('pause', {})).status).toBe(403);
+      expect((await c.host('pause', {})).status).toBe(200);
+      c.reload();
+      vi.setSystemTime(2_010_050);
+      await c.alarm();
+      expect((await c.join('B', 'T26')).status).toBe(200);
+      expect(c.rooms.size).toBe(2);
+      for (const heat of c.rooms.values()) expect(heat.pausedAt).toBe(1_010_050);
+      expect((await c.host('resume', {})).status).toBe(200);
+      for (const heat of c.rooms.values()) {
+        expect(heat.pausedAt).toBeUndefined();
+        expect(heat.startedAt).toBe(2_000_000);
+      }
+      vi.setSystemTime(2_011_100);
+      await c.host('pause', {});
+      vi.setSystemTime(3_000_000);
+      const { room } = await (await c.host('end', {})).json();
+      expect(room.status).toBe('ended');
+      expect(room.endedAt - room.startedAt).toBe(11_100);
+      expect((await c.host('resume', {})).status).toBe(409);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('cancels a lobby and rejects a replay of a previously admitted join', async () => {
     const c = await fixture();
     const request = crypto.randomUUID();
@@ -117,6 +149,21 @@ describe('campaign enrollment and standings', () => {
     expect(pending.campaignStandings).not.toHaveBeenCalled();
   });
 
+  it('preserves scenario rules and a shared zero seed across reloads and multiple heats', async () => {
+    const scenario = { seed: 0, startCash: 920, mtbfSec: 60, repairSec: 12 };
+    const c = await fixture(2, 26, 52, { scenario });
+    c.reload();
+    expect((await (await c.call('info')).json()).scenario).toEqual(scenario);
+    await c.join('Amy', 'T1');
+    await c.join('Ben', 'T26');
+    expect(c.rooms.size).toBe(2);
+    for (const r of c.rooms.values()) {
+      const args = r.campaignInit.mock.calls[0];
+      expect(args[4].scenario).toEqual(scenario);
+      expect(args[5]).toBe(0);
+    }
+  });
+
   it('restores the host tier cap and forwards it to each heat', async () => {
     const c = await fixture(1, 0, 50, { startTier: 2, maxTier: 2 });
     c.reload();
@@ -140,6 +187,21 @@ describe('campaign enrollment and standings', () => {
     expect(await (await c.join('Same student', 'T125', request)).json()).toEqual(retries[0]);
     expect((await c.join('Different', 'T125', request)).status).toBe(409);
     expect((await (await c.call('info')).json()).playerCount).toBe(500);
+  });
+
+  it('uses the selected score across heats and leaves ineligible factories unranked', async () => {
+    const c = await fixture(2, 26, 52, { mission: undefined, scoring: 'quality' });
+    expect((await (await c.call('info')).json()).scoring).toBe('quality');
+    const left = await (await c.join('A', 'T1')).json();
+    const right = await (await c.join('B', 'T26')).json();
+    c.rooms.get(left.roomCode).rows = [
+      { ...row(1, null), score: 95, manufacturedSold: 19 },
+      { ...row(2, null), score: null, manufacturedSold: 3, netWorth: 999 },
+    ];
+    c.rooms.get(right.roomCode).rows = [{ ...row(1, null), score: 95, manufacturedSold: 38 }];
+    expect((await c.host('start', {})).status).toBe(200);
+    const board = await (await c.host('board')).json();
+    expect(board.rows.map(r => [r.id, r.rank])).toEqual([['T26', 1], ['T1', 2], ['T2', 0]]);
   });
 
   it('ranks official ticks across rooms and retries a failed final checkpoint before publishing', async () => {
@@ -185,6 +247,26 @@ describe('campaign enrollment and standings', () => {
     late.campaignBoard.mockRejectedValue(new Error('Room offline'));
     expect((await (await c.host('board')).json()).rows).toEqual(final.rows);
     expect(await (await c.host('results.csv')).text()).toContain('Team 26');
+  });
+
+  it('keeps live machine counts and costs on the instructor board, including both student delivery paths', async () => {
+    const c = await fixture();
+    const ticket = await (await c.join('A', 'T1')).json();
+    const heat = c.rooms.get(ticket.roomCode);
+    heat.rows = [{ ...row(1, 30), condition: { starved: 2 }, costs: { material: 30 }, goodSold: 5 }];
+    await c.host('start', {});
+    await c.alarm();
+    const auth = new URLSearchParams({ room: ticket.roomCode, id: ticket.playerId, token: ticket.token });
+    const student = await (await c.call('board?' + auth)).json();
+    const host = await (await c.host('board')).json();
+    expect(host.rows[0].condition.starved).toBe(2);
+    const pushed = heat.campaignStandings.mock.lastCall[0];
+    for (const r of [student.you, student.rows[0], pushed.own[0], pushed.top[0]]) {
+      expect(r.rank).toBe(1);
+      expect(r).not.toHaveProperty('condition');
+      expect(r).not.toHaveProperty('goodSold');
+      expect(r).not.toHaveProperty('costs');
+    }
   });
 
   it('pushes one shared sample per interval to every occupied heat, with private rows scoped by heat', async () => {

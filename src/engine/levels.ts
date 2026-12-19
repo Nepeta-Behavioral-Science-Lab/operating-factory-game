@@ -3,7 +3,7 @@
 
 import type { GameData } from './data';
 import {
-  applyAction, createGame, recentLeadSec, salesRate,
+  applyAction, createGame, salesRate,
   type Action, type Dir, type GameState, type Rules,
 } from './engine';
 import type { MapDef } from './map';
@@ -118,11 +118,11 @@ export const LEVELS: LevelDef[] = [
     hints: [
       { en: 'Place the extractor on the grey scrap deposit. Choose Cancel to finish placing, then select the extractor. Choose Edit output and make sure the arrow next to the conveyor leading to the melter is on.', zh: '把開採機放在灰色的廢鋼礦區上。按「取消」結束放置，再點選開採機。選擇「編輯出料方向」，確認通往熔爐的輸送帶旁的箭頭已開啟。' },
       { en: 'Order: extractor, melter (2 scrap make 1 billet), roller (1 billet makes 1 sheet), sales dock. Drag to lay conveyors between them.', zh: '順序：開採機 → 熔爐（2 份廢鋼成 1 塊鋼坯）→ 軋延機（1 塊鋼坯成 1 片鋼板）→ 銷售站。用拖曳方式在機台之間鋪輸送帶。' },
-      { en: 'Watch the KPI panel: throughput is set by the slowest station.', zh: '注意右側 KPI：產出率由最慢的工作站決定。' },
+      { en: 'Compare the rate of good sheet sales with the capacity of each station. Allow time for the first sheets to reach the dock.', zh: '比較鋼板良品的銷售速率與各站產能。第一批鋼板需要時間才能到達銷售站。' },
     ],
     debrief: {
-      en: 'Each station has a cycle time: the melter needs 2 s per billet and the roller 3 s per sheet. A line can never run faster than its slowest station, so this line makes at most 60 / 3 = 20 sheets per minute. That rate is the line\'s throughput.',
-      zh: '每個工作站都有週期時間：熔爐每塊鋼坯 2 秒，軋延機每片鋼板 3 秒。產線不可能比最慢的工作站更快，因此這條線每分鐘最多 60 ÷ 3 = 20 片，這就是產線的產出率（throughput）。',
+      en: 'At base speed a melter makes 30 billets/min and a roller turns one billet into a sheet every 3 seconds. One roller can supply 20 sheets/min. That is its capacity. Actual sales can be lower if the roller waits for billets or its output is blocked.',
+      zh: '基礎速度下，熔爐每分鐘可製造 30 塊鋼坯，軋延機每 3 秒可將 1 塊鋼坯加工成 1 片鋼板。因此一台軋延機的產能是每分鐘 20 片。若缺料或出料受阻，實際銷售速率可能更低。',
     },
     map: lineMap('practice-1', 600),
     rules: { allowed: BASIC },
@@ -143,13 +143,13 @@ export const LEVELS: LevelDef[] = [
       zh: '把產出提高到每分鐘至少 28 片並維持 30 秒。預算有限，請把錢花在關鍵處。',
     },
     hints: [
-      { en: 'Click each machine to see its utilisation. The bottleneck is outlined with a dashed red line.', zh: '點選各機台查看利用率。瓶頸會以紅色虛線框標示。' },
-      { en: 'Each upgrade adds 25% speed. Upgrading a machine that is not the bottleneck adds cost but no output.', zh: '每次升級提高 25% 速度。升級非瓶頸的機台只會增加成本，不會增加產出。' },
+      { en: 'The red outline marks the busiest station above 85% utilisation. Check for a queue before it and idle time after it. Does increasing its capacity raise sheet sales?', zh: '紅色虛線標示利用率超過 85% 且最忙的機台。觀察上游是否排隊、下游是否缺料。提高這台機器的產能後，鋼板銷售速率有增加嗎？' },
+      { en: 'Each upgrade adds 25% of base speed. Compare the new capacity with the next station before spending more.', zh: '每次升級增加基礎速度的 25%。再次投資前，先比較升級後的產能與下一站的產能。' },
       { en: 'After you lift one bottleneck, check again: the constraint may move to another station.', zh: '解除一個瓶頸後再檢查一次：限制可能轉移到另一個工作站。' },
     ],
     debrief: {
-      en: 'The Theory of Constraints has five focusing steps: identify the constraint, exploit it, subordinate everything else to it, elevate it, and repeat. An hour lost at the bottleneck is an hour lost for the whole line; an hour saved elsewhere is an illusion.',
-      zh: '限制理論的五個聚焦步驟：找出限制、充分利用、讓其他環節配合限制、提升限制、然後重複。瓶頸損失一小時就是整條線損失一小時；在非瓶頸省下的時間只是假象。',
+      en: 'Start by finding what limits sheet sales. Keep that station supplied, pace the other stations to match it, then add capacity if needed. Check again after each change because the constraint can move.',
+      zh: '先找出限制鋼板銷售速率的環節，讓該站保持供料，並調整其他站的節奏與它配合。必要時再增加產能。每次調整後都要重新檢查，因為瓶頸可能轉移。',
     },
     map: lineMap('practice-2', 500),
     rules: { allowed: BASIC },
@@ -171,12 +171,12 @@ export const LEVELS: LevelDef[] = [
     },
     hints: [
       { en: 'A splitter sends items to its front, right and left in turn. Use it to feed a second roller.', zh: '分流器會輪流把物料送往前方、右方與左方，可用來供應第二台軋延機。' },
-      { en: 'Two machines in parallel double capacity at that stage. Compare the cost with several upgrades.', zh: '兩台機台並聯可使該站產能加倍。請與多次升級的成本比較。' },
+      { en: 'Two identical rollers in parallel double rolling capacity if both have a steady supply of billets. Check the melter too.', zh: '兩台相同的軋延機並聯，且供料充足時，軋延站的產能可加倍。也要檢查熔爐的產能。' },
       { en: 'Balance the line: once the rollers are fast enough, the melter becomes the limit.', zh: '平衡產線：軋延機夠快之後，熔爐就會成為限制。' },
     ],
     debrief: {
-      en: 'Capacity must match demand at every stage. Required capacity per station = demand x cycle time. A balanced line has similar capacity at each station, so little money is tied up in machines that wait.',
-      zh: '每一站的產能都必須跟上需求。所需產能 = 需求 × 週期時間。平衡的產線各站產能相近，閒置等待的機台就少，資金也不會被綁住。',
+      en: 'For 36 sheets/min, each requiring 3 seconds on a base roller, you need 108 seconds of rolling per minute. Divide by 60 seconds per machine and round 1.8 up to two rollers. Together they can make 40 sheets/min if fed enough billets.',
+      zh: '每分鐘需要 36 片鋼板，每片需占用基礎軋延機 3 秒，合計每分鐘需要 108 秒的軋延時間。每台每分鐘可用 60 秒，108 ÷ 60 = 1.8，向上取整後需要 2 台。供料充足時，兩台每分鐘可製造 40 片。',
     },
     map: lineMap('practice-3', 900),
     rules: { allowed: [...BASIC, 'splitter', 'merger'], demand: { steel_sheet: 60 } },
@@ -197,13 +197,13 @@ export const LEVELS: LevelDef[] = [
       zh: '開採機投入的鋼坯遠多於軋延機能處理的量。請維持每分鐘至少 18 片，同時把平均前置時間降到 12 秒以內，並維持 30 秒。',
     },
     hints: [
-      { en: 'Click the extractor and set a release limit close to what the roller can process (about 20 per minute).', zh: '點選開採機，把投料上限設在接近軋延機處理能力的數值（約每分鐘 20 個）。' },
-      { en: 'Click the roller and make its input buffer smaller. A big buffer only stores waiting items.', zh: '點選軋延機並縮小輸入緩衝區。大緩衝區只會堆放等待中的物料。' },
-      { en: "Little's Law: WIP = throughput x lead time. With the same throughput, less WIP means shorter lead time. Items already waiting must drain first.", zh: '利特爾法則：在製品 = 產出率 × 前置時間。產出率不變時，在製品越少，前置時間越短。已經在排隊的物料需要先消化。' },
+      { en: 'This level starts with a level 3 roller. It handles one billet every 2 seconds, or 30/min. Try matching the extractor to that rate.', zh: '本關一開始就有一台 3 級軋延機，每 2 秒加工 1 塊鋼坯，每分鐘能處理 30 塊。試著讓開採機的投料速率與它一致。' },
+      { en: 'If a queue has already formed, release fewer than 30 billets/min until it drains. A smaller input buffer can move the queue back onto the belt.', zh: '若已出現排隊，先將投料速率降到每分鐘 30 塊以下，讓積壓的鋼坯逐漸消化。縮小輸入緩衝區可能只會把隊伍移到輸送帶上。' },
+      { en: 'For steady one-to-one flow, average WIP = throughput per minute × average lead time in seconds ÷ 60. Compare averages over the same interval once the line settles.', zh: '在穩定且一進一出的產線上，平均在製品數 = 每分鐘產出率 × 平均前置時間（秒）÷ 60。等產線穩定後，使用同一時段的平均值比較。' },
     ],
     debrief: {
-      en: "Little's Law links three measures: WIP = throughput x lead time. Releasing work faster than the bottleneck can process it does not raise output; it only builds queues, ties up cash and stretches lead time. Pull systems such as Kanban and CONWIP limit release to the bottleneck's pace.",
-      zh: '利特爾法則連結三個指標：在製品 = 產出率 × 前置時間。投料速度超過瓶頸處理能力並不會提高產出，只會造成排隊、占用資金並拉長前置時間。看板（Kanban）與 CONWIP 等拉式系統會依瓶頸節奏限制投料。',
+      en: 'On the starting layout, 11 belt cells take 5.5 seconds and rolling takes 2 seconds. With no waiting, each sheet takes 7.5 seconds. At a steady 30 sheets/min, Little’s Law gives 30 × 7.5 ÷ 60 = 3.75 units of average WIP. The first minute includes startup. Extra releases build a queue without raising roller capacity.',
+      zh: '初始配置有 11 格輸送帶，運送需 5.5 秒，軋延需 2 秒。若無排隊，每片前置時間為 7.5 秒。穩定產出每分鐘 30 片時，依利特爾法則，平均在製品數為 30 × 7.5 ÷ 60 = 3.75 件。第一分鐘包含啟動時間。加快投料只會造成排隊，無法提高軋延機產能。',
     },
     map: {
       id: 'practice-4', name: 'practice-4', width: 20, height: 10, startCash: 300, blocked: [],
@@ -304,7 +304,7 @@ export const LEVELS: LevelDef[] = [
       { en: 'Every route into the dock needs inspection, including any new lines you build.', zh: '每條通往銷售站的產線都要經過檢驗，包括新建的產線。' },
       { en: 'Compare units caught at inspection with units returned by customers in the Quality dashboard.', zh: '在品質面板比較檢驗剔除件數與客戶退貨件數。' },
     ],
-    debrief: { en: 'The dock received good sheets because inspection caught defective ones. Those rejects still consumed steel and machine time. Improving the roller reduces that waste.', zh: '檢驗站攔下不良品，讓銷售站收到合格鋼板。這些不良品仍消耗鋼材與加工時間，改善軋延機品質可以減少這項浪費。' },
+    debrief: { en: 'Compare good shipments, rejects caught at inspection and customer returns. Inspection can prevent a return, but the rejected sheet still consumed steel and machine time. Improving the roller reduces defects at the source.', zh: '比較良品出貨量、檢驗剔除件數與客戶退貨件數。檢驗可避免退貨，但被剔除的鋼板仍耗用了鋼材與機台時間。改善軋延機能從源頭減少不良品。' },
     map: lineMap('practice-7', 500),
     rules: { allowed: [...BASIC, 'inspector'], defects: { roller: 0.1 } },
     setup: SHEET_LINE.filter(a => !(a.type === 'place' && a.x === 12 && a.y === 2)),
@@ -323,9 +323,11 @@ export function createLevelGame(level: LevelDef, data: GameData, seed = level.nu
     const r = applyAction(state, data, a);
     if (!r.ok) throw new Error(`Level ${level.id} setup failed at ${JSON.stringify(a)}: ${r.error}`);
   }
+  state.replay = { events: [] }; // The starting layout is provided by the lesson.
   state.rules = structuredClone(level.rules);
   state.cash = level.map.startCash;
   state.stats.buildCost = 0;
+  if (level.goal.type === 'leanFlow') state.stats.goalLead = { item: level.goal.item, ticks: [] };
   for (const k in state.entities) state.entities[k].spent = Math.min(state.entities[k].spent, data.machines[state.entities[k].type].cost);
   return state;
 }
@@ -345,6 +347,11 @@ function starMet(state: GameState, data: GameData, rule: StarRule, finishTick: n
     case 'defectsAtMost':
       return state.stats.defectsShipped <= rule.n;
   }
+}
+
+function goalLeadSec(state: GameState, data: GameData): number | undefined {
+  const ticks = state.stats.goalLead?.ticks;
+  return ticks?.length ? ticks.reduce((sum, t) => sum + t, 0) / ticks.length / data.tickRate : undefined;
 }
 
 /** Evaluate the level goal after a simulation step. Returns the updated progress. */
@@ -370,7 +377,7 @@ export function updateLevel(state: GameState, data: GameData, level: LevelDef, p
     case 'leanFlow': {
       const ok = state.tick >= 30 * data.tickRate
         && salesRate(state, data, 30, g.item) >= g.minPerMin
-        && recentLeadSec(state, data, 20) <= g.maxLeadSec;
+        && (goalLeadSec(state, data) ?? Infinity) <= g.maxLeadSec;
       p.holdTicks = ok ? p.holdTicks + 1 : 0;
       p.ratio = p.holdTicks / holdNeed;
       met = p.holdTicks >= holdNeed;
@@ -407,11 +414,11 @@ export function goalStatus(state: GameState, data: GameData, level: LevelDef): {
     case 'sell':
       return [{ label: { en: 'Sheets sold', zh: '已售出' }, value: `${state.stats.sold[g.item] ?? 0} / ${g.count}` }];
     case 'rate':
-      return [{ label: { en: 'Output (last 30 s)', zh: '產出（近 30 秒）' }, value: `${salesRate(state, data, 30, g.item).toFixed(1)} / ≥${g.perMin} /min` }];
+      return [{ label: { en: 'Sheets sold (last 30 s)', zh: '鋼板銷售（近 30 秒）' }, value: `${salesRate(state, data, 30, g.item).toFixed(1)} / ≥${g.perMin} /min` }];
     case 'leanFlow':
       return [
-        { label: { en: 'Output (last 30 s)', zh: '產出（近 30 秒）' }, value: `${salesRate(state, data, 30, g.item).toFixed(1)} / ≥${g.minPerMin} /min` },
-        { label: { en: 'Lead time (last 20)', zh: '前置時間（近 20 件）' }, value: `${state.stats.recentLead.length ? recentLeadSec(state, data, 20).toFixed(1) : '—'} / ≤${g.maxLeadSec} s` },
+        { label: { en: 'Sheets sold (last 30 s)', zh: '鋼板銷售（近 30 秒）' }, value: `${salesRate(state, data, 30, g.item).toFixed(1)} / ≥${g.minPerMin} /min` },
+        { label: { en: 'Sheet lead time (last 20)', zh: '鋼板前置時間（近 20 件）' }, value: `${goalLeadSec(state, data)?.toFixed(1) ?? '—'} / ≤${g.maxLeadSec} s` },
       ];
     case 'quality':
       return [

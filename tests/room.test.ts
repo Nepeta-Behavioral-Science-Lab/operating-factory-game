@@ -54,6 +54,22 @@ describe('competition room', () => {
     }
   });
 
+  it('ends at the paused tick without advancing production or charging costs', () => {
+    const r = new RoomCore(meta());
+    const a = r.join('Amy', T0);
+    if (!a.ok) throw new Error();
+    expect(r.setPaused(true, T0)).toBeTruthy();
+    r.start(T0);
+    for (const action of line) expect(r.act(a.player.id, action, 0, T0).ok).toBe(true);
+    expect(r.setPaused(true, T0 + 17_125)).toBeNull();
+    const saved = structuredClone(r.states.get(a.player.id)!);
+    r.advance(a.player.id, 9999);
+    r.end(T0 + 1_000_000);
+    expect(r.clockTick(T0 + 1_000_000)).toBe(171);
+    expect(r.states.get(a.player.id)).toEqual(saved);
+    expect(r.setPaused(false, T0 + 1_000_001)).toBeTruthy();
+  });
+
   it('refuses actions before the start and after the end', () => {
     const r = new RoomCore(meta());
     const a = r.join('Amy', T0);
@@ -97,6 +113,7 @@ describe('competition room', () => {
     // Two untouched factories tie on net worth and share a rank.
     expect(rows[1].rank).toBe(rows[2].rank);
     const csv = resultsCsv(r, rows);
+    expect(csv.split('\n').find(line => line.includes(',Idle,'))!.split(',')[7]).toBe('');
     expect(csv.split('\n')[1]).toMatch(/^rank,name,net_worth/);
     expect(csv).toContain('Builder');
   });
@@ -132,6 +149,69 @@ describe('competition room', () => {
     while (local.tick < 2000) step(local, DEFAULT_DATA);
     r.advance(a.player.id, 2000);
     expect(checksum(r.states.get(a.player.id)!)).toBe(checksum(local));
+  });
+});
+
+describe('whole-round factory scoring', () => {
+  it.each(['profit', 'throughput', 'quality', 'efficiency'] as const)('ranks %s independently of wealth and a rolling sales window', scoring => {
+    const room = new RoomCore(meta({ scoring }));
+    for (const name of ['Idle', 'B', 'A']) room.join(name, T0);
+    room.start(T0);
+    for (const [id, state] of room.states) {
+      const name = room.players.get(id)!.name;
+      state.tick = 120 * DEFAULT_DATA.tickRate;
+      if (name === 'Idle') {
+        state.cash += 10000;
+        state.stats.sold = { steel_sheet: 200 }; // Resold purchases cannot pad production.
+        continue;
+      }
+      state.stats.revenue = name === 'A' ? 150 : 120;
+      state.stats.purchaseCost = 50;
+      state.stats.manufacturedSold = { steel_sheet: name === 'A' ? 20 : 10 };
+      state.stats.manufacturedReturns = name === 'A' ? 5 : 4;
+      state.stats.wipIntegral = state.tick * 2;
+    }
+    expect(room.info(true).scoring).toBe(scoring);
+    const rows = room.leaderboard();
+    expect(rows[0]).toMatchObject({ name: 'A', rank: 1,
+      score: { profit: 100, throughput: 10, quality: 80, efficiency: 5 }[scoring] });
+    expect(rows[1]).toMatchObject({ name: 'B', rank: 2 });
+    if (scoring === 'quality' || scoring === 'efficiency') {
+      expect(rows[2]).toMatchObject({ name: 'Idle', rank: 0, score: null });
+      for (const state of room.states.values()) state.stats.manufacturedSold = { steel_sheet: 9 };
+      expect(room.leaderboard().every(r => !r.rank && r.score === null)).toBe(true);
+    }
+    expect(resultsCsv(room, rows)).toContain('scoring,score,manufactured_good_sales');
+  });
+
+  it('counts inspected local production and rejects inspected purchases even when sold at the same time', () => {
+    const mission = { item: 'steel_sheet', quantity: 1, manufacturedOnly: true };
+    const room = new RoomCore(meta({ mission, startTier: 2, defectRate: 0, scoring: 'quality' }));
+    const player = room.join('Ada', T0);
+    if (!player.ok) throw new Error(player.error);
+    room.start(T0);
+    const id = player.player.id;
+    const state = room.states.get(id)!;
+    state.cash = 100000;
+    const y = state.floors.find(f => f.id === 2)!.y0 + 6;
+    const acts: Action[] = [
+      { type: 'place', machine: 'purchasing_dock', x: 6, y, dir: 0 },
+      { type: 'setPurchase', x: 6, y, item: mission.item },
+      { type: 'place', machine: 'inspector', x: 8, y, dir: 0 },
+      { type: 'place', machine: 'sales_dock', x: 9, y, dir: 0 },
+    ];
+    for (const action of acts) expect(room.act(id, action, 0, T0).ok).toBe(true);
+    room.advance(id, 600);
+    expect(state.stats.sold.steel_sheet).toBeGreaterThan(0);
+    expect(room.leaderboard()[0].mission).toEqual({ delivered: 0, finishTick: null });
+    for (const action of [...line.slice(0, 3),
+      { type: 'place', machine: 'inspector', x: 7, y: 2, dir: 0 },
+      { type: 'place', machine: 'sales_dock', x: 8, y: 2, dir: 0 },
+    ] as Action[]) expect(room.act(id, action, 600, T0 + 60000).ok).toBe(true);
+    room.advance(id, 1200);
+    expect(state.stats.manufacturedSold!.steel_sheet).toBeGreaterThan(0);
+    expect(room.leaderboard()[0].mission!.finishTick).toBeGreaterThan(600);
+    expect(resultsCsv(room, room.leaderboard())).toContain('manufactured_only');
   });
 });
 

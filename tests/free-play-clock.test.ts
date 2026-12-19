@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { FreePlayClock, decodeFreeSave } from '../src/client/free-play-clock';
-import { DEFAULT_DATA, applyAction, createGame, serialize, step, stepMany } from '../src/engine';
+import { DEFAULT_DATA, applyAction, createGame, kpis, serialize, step, stepMany } from '../src/engine';
 
 function factory() {
   const game = createGame({
@@ -14,6 +14,20 @@ function factory() {
 }
 
 describe('free-play session time', () => {
+  it('keeps legacy lead times aligned and rebuilds the WIP history from observed ticks', () => {
+    const old = factory();
+    old.tick = 630;
+    old.stats.recentSales = [{ tick: 260, item: 'steel_scrap' }, { tick: 360, item: 'steel_scrap' }];
+    old.stats.recentLead = [1000, 12, 20];
+    const s = decodeFreeSave(serialize(old));
+    expect(kpis(s, DEFAULT_DATA).avgLeadSec).toBe(1.6);
+    stepMany(s, DEFAULT_DATA, 610);
+    expect(s.stats.wipWindow?.values).toHaveLength(600);
+    expect(kpis(decodeFreeSave(serialize(s)), DEFAULT_DATA)).toEqual(kpis(s, DEFAULT_DATA));
+    s.stats.wipWindow!.next = -1;
+    expect(() => decodeFreeSave(serialize(s))).toThrow(/history/);
+  });
+
   it('accounts for speed changes, fractional ticks and time paused across missed frames', () => {
     let now = 0;
     const clock = new FreePlayClock(() => now);

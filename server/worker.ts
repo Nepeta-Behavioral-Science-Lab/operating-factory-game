@@ -12,14 +12,17 @@ export { Campaign };
 import { DurableObject } from 'cloudflare:workers';
 import { CREDIT_LIMIT_CHOICES, DEFAULT_CREDIT_LIMIT, DEFAULT_DATA, DEFAULT_DEFECT_RATE, DEFECT_RATE_CHOICES, EXPANSION_PRESETS, deserialize, expansionLayoutError, maxStartTier, serialize, type Action, type ExpansionLayout } from '../src/engine';
 import {
-  CODE_ALPHABET, CODE_LENGTH, MAX_DURATION_MIN, MIN_DURATION_MIN, cancellationError, deliveryItems, deliveryMissionError, normaliseCode, teamSettingsError, MAX_CAMPAIGN_PLAYERS, MAX_CAMPAIGN_TEAMS, MAX_TEAM_SIZE, TICK_MS, isCampaignCode,
+  SCORING_MODES, scenarioError, CODE_ALPHABET, CODE_LENGTH, MAX_DURATION_MIN, MIN_DURATION_MIN, cancellationError, deliveryItems, deliveryMissionError, normaliseCode, teamSettingsError, MAX_CAMPAIGN_PLAYERS, MAX_CAMPAIGN_TEAMS, MAX_TEAM_SIZE, TICK_MS, isCampaignCode,
   type BoardRow, type CampaignStandings, type ClientMsg, type CreateRoomRequest, type JoinResponse, type RoomInfo, type DeliveryMission, type ServerMsg,
 } from '../src/shared/protocol';
-import { MAPS, RoomCore, randomId, resultsCsv, type PlayerRec, type RoomMeta, type TeamRec } from './room-core';
+import { MAPS, RoomCore, randomId, resultsCsv, studentRows, type PlayerRec, type RoomMeta, type TeamRec } from './room-core';
 
 /** Team settings of a new room, as stored in its metadata. */
 export interface RoomSettings {
+  scenario?: CreateRoomRequest['scenario'];
+  assistance?: CreateRoomRequest['assistance'];
   mission?: DeliveryMission;
+  scoring?: CreateRoomRequest['scoring'];
   teamSize: number;
   teamCount: number;
   lobbyPick: boolean;
@@ -61,6 +64,12 @@ export default {
         return json({ error: 'Invalid request.' }, 400);
       }
       if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ error: 'Invalid request.' }, 400);
+      if (body.assistance !== undefined && !['guided', 'standard', 'exam'].includes(body.assistance)) {
+        return json({ error: 'Invalid assistance level.' }, 400);
+      }
+      if (body.scoring !== undefined && !SCORING_MODES.includes(body.scoring)) return json({ error: 'Invalid scoring mode.' }, 400);
+      const scenarioErr = scenarioError(body.scenario);
+      if (scenarioErr) return json({ error: scenarioErr }, 400);
       const missionErr = deliveryMissionError(body.mission);
       if (missionErr) return json({ error: missionErr }, 400);
       const durationMin = Number(body.durationMin);
@@ -71,7 +80,11 @@ export default {
       const highestTier = maxStartTier(MAPS[Object.keys(MAPS)[0]], DEFAULT_DATA);
       const maxTier = body.maxTier ?? highestTier;
       const teams: RoomSettings = {
-        mission: body.mission && { item: body.mission.item, quantity: body.mission.quantity },
+        scenario: body.scenario,
+        assistance: body.assistance ?? 'standard',
+        scoring: body.mission ? undefined : body.scoring,
+        mission: body.mission && { item: body.mission.item, quantity: body.mission.quantity,
+          ...(body.mission.manufacturedOnly && { manufacturedOnly: true }) },
         teamSize: Number(body.teamSize ?? 1),
         teamCount: Number(body.teamCount ?? 0),
         lobbyPick: body.lobbyPick !== false,
@@ -131,7 +144,7 @@ export default {
       return json({ error: 'Could not create a room. Please try again.' }, 503);
     }
 
-    const campaignRoute = /^\/api\/campaigns\/([A-Za-z0-9]+)\/(?:info|join|board|start|end|cancel|results\.csv)$/.exec(url.pathname);
+    const campaignRoute = /^\/api\/campaigns\/([A-Za-z0-9]+)\/(?:info|join|board|start|pause|resume|end|cancel|results\.csv)$/.exec(url.pathname);
     if (campaignRoute) {
       const code = campaignRoute[1].toUpperCase();
       if (!isCampaignCode(code)) return json({ error: 'Campaign not found.' }, 404);
@@ -178,8 +191,10 @@ export class Room extends DurableObject<Env> {
     const now = Date.now();
     const meta: RoomMeta = {
       code, title, hostKey: randomId(24), mapId: Object.keys(MAPS)[0], durationSec,
+      assistance: teams?.assistance ?? 'standard',
       mission: teams?.mission,
-      status: 'lobby', createdAt: now, startedAt: 0, endedAt: 0, seed: campaign?.seed ?? ((now ^ 0x5bd1e995) >>> 0),
+      scoring: teams?.scoring,
+      status: 'lobby', createdAt: now, startedAt: 0, endedAt: 0, seed: campaign?.seed ?? teams?.scenario?.seed ?? ((now ^ 0x5bd1e995) >>> 0),
       ...(campaign && { campaignCode: campaign.code, teamOffset: campaign.teamOffset }),
       teamSize: teams?.teamSize ?? 1, teamCount: teams?.teamCount ?? 0, lobbyPick: teams?.lobbyPick ?? true,
       expansion: teams?.expansion ?? true,
@@ -188,6 +203,7 @@ export class Room extends DurableObject<Env> {
       layout: teams?.layout,
       defectRate: teams?.defectRate ?? DEFAULT_DEFECT_RATE,
       creditLimit: teams?.creditLimit ?? 0,
+      scenario: teams?.scenario,
     };
     this.core = new RoomCore(meta);
     this.save(true);
@@ -282,9 +298,18 @@ export class Room extends DurableObject<Env> {
     return { playerId: result.player.id, token: result.player.token };
   }
 
-  async campaignClock(code: string, startedAt: number, endedAt: number): Promise<void> {
+  async campaignClock(code: string, startedAt: number, endedAt: number, pausedAt?: number, revision = 0): Promise<void> {
     const core = await this.campaignCore(code);
     if (core.meta.status === 'cancelled') return;
+    // A slower RPC from a previous board refresh must not undo a newer host command.
+    if (revision < (core.meta.clockRevision ?? 0)) return;
+    if (revision > (core.meta.clockRevision ?? 0) && core.meta.status !== 'ended') {
+      core.meta.clockRevision = revision;
+      core.meta.startedAt = startedAt;
+      core.meta.pausedAt = pausedAt;
+      core.advanceAll(Date.now(), 0);
+      this.campaignStartPending = true;
+    }
     if (startedAt && core.meta.status === 'lobby') {
       const err = core.start(startedAt, true);
       if (err) throw new Error(err);
@@ -292,7 +317,8 @@ export class Room extends DurableObject<Env> {
     }
     if (this.campaignStartPending) {
       this.save(true);
-      await this.ctx.storage.setAlarm(Math.min(Date.now() + TICK_ALARM_MS, startedAt + core.meta.durationSec * 1000));
+      const next = Date.now() + TICK_ALARM_MS;
+      await this.ctx.storage.setAlarm(pausedAt === undefined ? Math.min(next, startedAt + core.meta.durationSec * 1000) : next);
       if (!this.campaignStartPending) return;
       this.campaignStartPending = false;
       this.broadcastRoom();
@@ -438,9 +464,10 @@ export class Room extends DurableObject<Env> {
     const rows = core.leaderboard();
     const now = Date.now();
     const final = core.meta.status === 'ended';
-    const top = rows.slice(0, 10);
+    const visible = studentRows(rows, final);
+    const top = visible.slice(0, 10);
     for (const ws of this.ctx.getWebSockets('host')) this.send(ws, { t: 'board', final, rows, total: rows.length, serverTime: now });
-    const byId = new Map(rows.map((r) => [r.id, r]));
+    const byId = new Map(visible.map((r) => [r.id, r]));
     for (const ws of this.ctx.getWebSockets('player')) {
       const a = ws.deserializeAttachment() as { id: string };
       this.send(ws, { t: 'board', final, rows: top, total: rows.length, you: byId.get(core.factoryOf(a.id) ?? ''), serverTime: now });
@@ -494,7 +521,7 @@ export class Room extends DurableObject<Env> {
       return;
     }
     if (this.finalSavePending) await this.finish(now);
-    if (core.meta.status === 'running') {
+    if (core.meta.status === 'running' && core.meta.pausedAt === undefined) {
       if (core.timeUp(now) && core.meta.frozenAt === undefined) {
         await this.finish(now);
       } else {
@@ -506,7 +533,7 @@ export class Room extends DurableObject<Env> {
     }
     if (core.meta.status === 'running') {
       const endAt = core.meta.startedAt + core.meta.durationSec * 1000;
-      await this.ctx.storage.setAlarm(core.meta.frozenAt !== undefined ? now + TICK_ALARM_MS : Math.min(now + TICK_ALARM_MS, endAt + 50));
+      await this.ctx.storage.setAlarm(core.meta.frozenAt !== undefined || core.meta.pausedAt !== undefined ? now + TICK_ALARM_MS : Math.min(now + TICK_ALARM_MS, endAt + 50));
     } else {
       await this.ctx.storage.setAlarm(core.meta.createdAt + 3 * 24 * 3600 * 1000 + 1000);
     }
@@ -521,8 +548,8 @@ export class Room extends DurableObject<Env> {
 
     if (core.meta.campaignCode && !url.pathname.endsWith('/ws')) return json({ error: 'Use the campaign code.' }, 403);
     if (url.pathname.endsWith('/info') && req.method === 'GET') {
-      const { title, durationSec, mission, startTier, maxTier, status } = core.meta;
-      return json({ title, durationSec, mission, startTier, maxTier, ...(status === 'cancelled' && { status }) });
+      const { title, durationSec, mission, scoring, scenario, startTier, maxTier, status } = core.meta;
+      return json({ title, durationSec, mission, scoring, scenario, startTier, maxTier, ...(status === 'cancelled' && { status }) });
     }
 
     if (url.pathname.endsWith('/cancel') && req.method === 'POST') {
@@ -630,6 +657,15 @@ export class Room extends DurableObject<Env> {
         this.broadcastRoom();
         for (const p of this.ctx.getWebSockets('player')) this.sendSnapshot(p, (p.deserializeAttachment() as { id: string }).id);
         this.broadcastBoard();
+      } else if (msg.t === 'pause' || msg.t === 'resume') {
+        const err = core.setPaused(msg.t === 'pause', now);
+        if (err) return this.send(ws, { t: 'error', message: err });
+        this.save();
+        this.broadcastRoom();
+        this.broadcastBoard(true);
+        if (core.meta.pausedAt === undefined) {
+          await this.ctx.storage.setAlarm(Math.min(now + TICK_ALARM_MS, core.meta.startedAt + core.meta.durationSec * 1000));
+        }
       } else if (msg.t === 'end') {
         await this.finish(now);
       } else if (msg.t === 'teamComplete') {

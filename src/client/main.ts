@@ -1,17 +1,27 @@
 import {
   DEFAULT_DATA, DX, DY, LEVELS, MAX_BUFFER, STARTER_MAP, FREE_MAPS, applyAction, canBuild, createGame, createLevelGame, deserialize,
   ROUTE_MODES, zonePrice, portMask, portSlots, dimsOf, entityCells, entityFront, footprint, hasOutputSides, hasPowerSwitch, outputDirs, outputPorts, sideCell, getEntity, goalStatus, inputCap, isUnlocked, kpis, machineSpeed,
-  MAX_SELL_AREA, CELL_PRICE, ESCALATION, EXPANSION_PRESETS, FIT_OUT_CELLS, MAX_AREAS, withExpansion, zoneFloor, extractorCapacity, UNDO_SELL_TICKS, newProgress, rebuildOccupancy, refundOf, serialize, step, updateLevel, upgradeCost, labRates, milestoneProgress, bomTotals, cycleSeconds, machineFor, recipeFor, floorOpen, purchasable, purchasePrice, startAtTier, maxStartTier,
+  MAX_SELL_AREA, CELL_PRICE, ESCALATION, EXPANSION_PRESETS, FIT_OUT_CELLS, MAX_AREAS, withExpansion, zoneFloor, releaseCapacity, extractorCapacity, UNDO_SELL_TICKS, newProgress, rebuildOccupancy, refundOf, serialize, step, updateLevel, upgradeCost, labRates, milestoneProgress, bomTotals, cycleSeconds, machineFor, recipeFor, floorOpen, purchasable, supplierPrice, startAtTier, maxStartTier,
   CREDIT_LIMIT_CHOICES, DEFAULT_CREDIT_LIMIT, creditLeft, creditLimitOf,
   tierAllowed, milestoneTier, researchTier, DEFECT_RATE_CHOICES, DEFAULT_DEFECT_RATE, SIX_SIGMA_RATE, SIX_SIGMA_RP, defectRateOf, productionRates, marketQuote, extractorSource,
   type Action, type Dir, type Entity, type ExpansionLayout, type MapDef, type FloorState, type GameState, type LevelDef, type LevelProgress, type MachineDef,
 } from '../engine';
+import { floorAt, machineCost } from '../engine';
+import { copyBlueprint, pasteBlueprint, type Blueprint } from './blueprint';
+import { tr } from './ops-common';
+import { drawHeat, heatControls, isStation, nextStation, type HeatMode } from './heatmap';
+import { advancedChoice, readScenario, scenarioBrief, scenarioFields } from './scenario';
+import { lessonFeedback } from './lesson-feedback';
+import { winningPlan } from './winning-plan';
+import { controlsTitle, opsTitle, openOps } from './operations';
 import { beltTile, beltItemPosition, cornerSide, DIAGONAL_IN, DIAGONAL_OUT, BELT_RAIL_HALF_WIDTH, BELT_PAPER_HALF_WIDTH, type BeltBends, type BeltTile, type MachineBeltCurve } from './belt-art';
 import { openCampaignDashboard, standingsFreshness } from './campaign-dashboard';
+import { conditionHeading, factorySnapshot, finalComparison, hostSummary } from './class-report';
 import { FreePlayClock, decodeFreeSave } from './free-play-clock';
+import { FREE_SLOTS, FreeSaveSlots, type FreeSlot } from './free-save-slots';
 import { getIconPack, iconPacks, itemIcon, itemIconHtml, machineIcon, machineIconHtml, machineIconBox, setIconPack } from './icons';
 import {
-  CAMP_CODE_LENGTH, CODE_LENGTH, MAX_CAMPAIGN_PLAYERS, MAX_CAMPAIGN_TEAMS, MAX_DURATION_MIN, MAX_PLAYERS, MAX_TEAMS, MAX_TEAM_SIZE, MIN_DURATION_MIN, TICK_MS, deliveryItems, isCampaignCode, normaliseCompetitionCode, normaliseTeamCode,
+  assistanceFor, missionDelivered, MIN_GOOD_SALES, SCORING_MODES, CAMP_CODE_LENGTH, CODE_LENGTH, MAX_CAMPAIGN_PLAYERS, MAX_CAMPAIGN_TEAMS, MAX_DURATION_MIN, MAX_PLAYERS, MAX_TEAMS, MAX_TEAM_SIZE, MIN_DURATION_MIN, TICK_MS, deliveryItems, isCampaignCode, normaliseCompetitionCode, normaliseTeamCode,
   type BoardRow, type CreateRoomResponse, type DeliveryMission, type JoinResponse, type RoomInfo, type ServerMsg, type TeamInfo,
 } from '../shared/protocol';
 import {
@@ -24,8 +34,8 @@ import {
 
 const data = DEFAULT_DATA;
 const highestTier = maxStartTier(STARTER_MAP, data);
-const SAVE_KEY = 'factory-ops-save-v2';
-const OLD_SAVE_KEY = 'factory-ops-save-v1';
+const slots = new FreeSaveSlots();
+const slotName = (slot: FreeSlot) => t('slotName').replace('{n}', String(slot));
 const STARS_KEY = 'factory-ops-stars-v1';
 
 // ---------- state ----------
@@ -64,10 +74,17 @@ type Competition = Extract<Mode, { kind: 'compete' }>;
 let serverOffset = 0;
 
 let mode: Mode = { kind: 'free' };
+function assistance() {
+  return mode.kind === 'compete' ? assistanceFor(mode.room) : 'guided';
+}
+
 const freeClock = new FreePlayClock();
 let pageAway = false;
-let game: GameState = loadSave() ?? createGame(STARTER_MAP, 1);
+// The menu has no active factory. Only Continue should open a stored game.
+let game: GameState = createGame(STARTER_MAP, 1);
 let speed = 1;
+let resumeSpeed = 1;
+let heatMode: HeatMode = 'off';
 let tool: string | null = null;
 let toolDir: Dir = 0;
 /** On a touch screen, the cell where the machine in hand would be placed (tap again to build). */
@@ -89,6 +106,9 @@ let overlayKind: 'menu' | 'confirmNew' | 'other' = 'other';
 const DIFFICULTY_STARS = (n: number) => '★'.repeat(n) + '☆'.repeat(3 - n);
 /** The sell tool: click or drag across tiles to sell what is there. */
 let sellMode = false;
+/** Free play only. The two area tools share drag handling, never their actions. */
+let blueprint: 'select' | Blueprint | null = null;
+let pasteAt: { x: number; y: number } | null = null;
 /** Cells of the sell drag in progress (start and current corner). */
 let sellDrag: { x0: number; y0: number; x1: number; y1: number } | null = null;
 /** An area chosen with the sell tool, waiting for Sell or Cancel. */
@@ -99,42 +119,16 @@ let sellConfirm: { x: number; y: number; until: number } | null = null;
 const CONFIRM_SELL_AT = 100;
 type Rect = { x: number; y: number; w: number; h: number };
 
-function loadSave() {
+function save(): boolean {
+  if (mode.kind !== 'free' || !gameShown) return true;
+  let ok = false;
   try {
-    const raw = localStorage.getItem(SAVE_KEY) ?? localStorage.getItem(OLD_SAVE_KEY);
-    if (!raw) return null;
-    const saved = decodeFreeSave(raw);
-    rebuildOccupancy(saved, data);
-    return saved;
+    ok = slots.write(serialize(game));
   } catch {
-    return null;
+    // Leave export visible if serialisation also fails.
   }
-}
-
-function hasSave(): boolean {
-  try {
-    return !!(localStorage.getItem(SAVE_KEY) ?? localStorage.getItem(OLD_SAVE_KEY));
-  } catch {
-    return false;
-  }
-}
-
-function clearSave() {
-  try {
-    localStorage.removeItem(SAVE_KEY);
-    localStorage.removeItem(OLD_SAVE_KEY);
-  } catch {
-    /* storage unavailable */
-  }
-}
-
-function save() {
-  if (mode.kind !== 'free' || !gameShown) return;
-  try {
-    localStorage.setItem(SAVE_KEY, serialize(game));
-  } catch {
-    /* storage unavailable: play continues without autosave */
-  }
+  $('#save-warning').hidden = ok;
+  return ok;
 }
 
 function loadStars(): Record<string, number> {
@@ -182,6 +176,7 @@ let prodOpen = false;
 const levelEl = $('#level-panel');
 const toastEl = $('#toast');
 const overlayEl = $('#overlay');
+const blueprintButton = $<HTMLButtonElement>('#btn-blueprint');
 const sellToolEl = $<HTMLButtonElement>('#btn-sell');
 const sellBarEl = $('#sell-bar');
 const selectionPanel = $('#selection-panel');
@@ -218,6 +213,10 @@ const pct = (r: number) => (r > 0 ? `${Math.round(r * 10000) / 100}%` : t('defec
 function act(a: Action): boolean {
   if (mode.kind === 'compete' && mode.room?.status !== 'running') {
     toast(t(mode.room?.status === 'ended' ? 'compEnded' : 'compWaiting'));
+    return false;
+  }
+  if (mode.kind === 'compete' && mode.room?.pausedAt !== undefined) {
+    toast(t('statusPaused'));
     return false;
   }
   if (mode.kind === 'compete' && (!mode.factoryReady || !mode.net.isOpen)) {
@@ -267,6 +266,8 @@ function listedMachines() {
 function setViewFloor(id: number) {
   if (!buildFloors().some((f) => f.id === id) || id === viewFloor) return;
   viewFloor = id;
+  pasteAt = null;
+  sellDrag = null;
   selected = null;
   selectedZone = null;
   editingOutput = false;
@@ -365,8 +366,11 @@ function applyStaticText() {
     el.setAttribute('aria-label', el.title);
   });
   document.title = t('title');
+  $('#ops-open').textContent = opsTitle();
+  $('#advanced-open').textContent = controlsTitle();
   const free = mode.kind === 'free';
   $('#file-group').hidden = !free;
+  if (!free) $('#save-warning').hidden = true;
   researchBtn.hidden = mode.kind === 'level';
   prodBtn.hidden = mode.kind === 'level';
   document.querySelectorAll<HTMLElement>('[data-guide-full-game]').forEach((row) => { row.hidden = researchBtn.hidden; });
@@ -375,10 +379,13 @@ function applyStaticText() {
     setProdOpen(false);
   }
   $('#speed-group').hidden = mode.kind === 'compete';
+  $('#speed-group').setAttribute('aria-label', tr('Game speed','遊戲速度'));
+  customSpeed.title = tr('Custom speed from 0.25× to 16× in steps of 0.25×','自訂速度，每次可調整 0.25 倍，範圍為 0.25 至 16 倍');
+  customSpeed.setAttribute('aria-label', customSpeed.title);
   levelEl.hidden = free;
   $('#mode-label').textContent = mode.kind === 'level'
     ? `${t('practicePath')} · ${mode.level.number}. ${loc(mode.level.title)}`
-    : mode.kind === 'compete' ? `${t('competition')} · ${mode.seat.campaignCode ?? mode.seat.code} · ${mode.seat.name}` : t('freePlay');
+    : mode.kind === 'compete' ? `${t('competition')} · ${mode.seat.campaignCode ?? mode.seat.code} · ${mode.seat.name}` : `${t('freePlay')} · ${slotName(slots.active)}`;
 }
 
 // ---------- palette ----------
@@ -405,13 +412,16 @@ function renderPalette() {
     const name = esc(machineName(d.id));
     const meta = locked
       ? `<span class="tile-meta">${sizeLabel(d.id)}</span><span class="tile-lock">${LOCK_SVG}${esc(lockInfo(d).short)}</span>`
-      : `<span class="tile-meta">${sizeLabel(d.id)} · ${money(d.cost)}</span>`;
-    const title = locked ? lockInfo(d).long : `${machineName(d.id)} ${sizeLabel(d.id)} ${money(d.cost)}`;
+      : `<span class="tile-meta">${sizeLabel(d.id)} · ${money(machineCost(game, d))}</span>`;
+    const title = locked ? lockInfo(d).long : `${machineName(d.id)} ${sizeLabel(d.id)} ${money(machineCost(game, d))}`;
     return `<button class="tile${tool === d.id ? ' active' : ''}${locked ? ' locked' : ''}" data-tool="${d.id}" title="${esc(title)}"${locked ? ' aria-disabled="true"' : ''}>
       ${i < 9 ? `<kbd>${i + 1}</kbd>` : ''}${swatchHtml(d.id, 34)}<span class="tile-name">${name}</span>${meta}</button>`;
   }).join('');
   paletteEl.innerHTML = `${floorBar}${tabBar}<div class="build-grid">${tiles}</div>`;
   fitTileNames();
+  blueprintButton.hidden = mode.kind !== 'free';
+  blueprintButton.classList.toggle('active', !!blueprint);
+  blueprintButton.setAttribute('aria-pressed', String(!!blueprint));
   sellToolEl.classList.toggle('active', sellMode);
   sellToolEl.setAttribute('aria-pressed', String(sellMode));
 }
@@ -434,6 +444,8 @@ function fitTileNames() {
 }
 
 function setSellMode(on: boolean) {
+  blueprint = null;
+  pasteAt = null;
   sellMode = on;
   editingOutput = false;
   sellDrag = null;
@@ -456,6 +468,31 @@ function askSell(r: Rect) {
 
 sellToolEl.addEventListener('click', () => setSellMode(!sellMode));
 
+function toggleBlueprint() {
+  if (mode.kind !== 'free') return;
+  const start = !blueprint;
+  setSellMode(false);
+  if (!start) return;
+  tool = null;
+  touchAim = null;
+  inspectMachine(undefined);
+  blueprint = 'select';
+  canvas.classList.add('selling');
+  if (narrowBoard.matches) canvas.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  renderPalette();
+  renderPanels(true);
+}
+blueprintButton.addEventListener('click', toggleBlueprint);
+
+function confirmPaste() {
+  if (mode.kind !== 'free' || !blueprint || blueprint === 'select' || !pasteAt) return;
+  const result = pasteBlueprint(game, data, blueprint, pasteAt);
+  if (!result.ok) return toast(errorText(result.error));
+  pasteAt = null;
+  toast(tr('Layout built. Choose another location or cancel.', '已建造配置，可選擇其他位置或取消。'));
+  renderPanels(true);
+}
+
 // Hold the right mouse button on a Build item to read what it does; release to close.
 const peekEl = document.createElement('div');
 peekEl.className = 'machine-card peek';
@@ -466,7 +503,7 @@ document.body.appendChild(peekEl);
 function showPeek(type: string, anchor: HTMLElement) {
   const def = data.machines[type];
   peekEl.innerHTML = `<div class="insp-head">${swatchHtml(type, 30)}<div><strong>${esc(machineName(type))}</strong>
-      <div class="muted small">${t('size')} ${sizeLabel(type)} · ${money(def.cost)}${runCostLabel(def)}</div></div></div>
+      <div class="muted small">${t('size')} ${sizeLabel(type)} · ${money(machineCost(game, def))}${runCostLabel(def)}</div></div></div>
     ${frameHtml(t('whatItDoes'), specBody(type), 'about')}`;
   peekEl.hidden = false;
   const a = anchor.getBoundingClientRect();
@@ -576,7 +613,7 @@ function noticeReturns() {
   returnToastAt = now;
   const insp = data.machines.inspector;
   const canInspect = game.rules.allowed ? game.rules.allowed.includes('inspector') : isUnlocked(game, insp?.research);
-  toast(`${t('returnToast').replace('{cost}', money(-cost))} ${t(canInspect ? 'returnHintPlace' : 'returnHintResearch')}`, 6000);
+  toast(`${t('returnToast').replace('{cost}', money(-cost))} ${assistance() === 'guided' ? t(canInspect ? 'returnHintPlace' : 'returnHintResearch') : ''}`, 6000);
 }
 
 const cashAlertEl = $('#cash-alert');
@@ -593,15 +630,17 @@ function renderCashAlert(waiting: number) {
   const limit = creditLimitOf(game);
   const left = creditLeft(game);
   const onCredit = limit > 0 && waiting === 0 && left > 0;
-  const pause = mode.kind === 'compete' ? t('cashPauseCompete') : speed === 0 ? t('cashPaused') : t('cashPause');
+  const pause = mode.kind === 'compete' ? t(mode.room?.pausedAt === undefined ? 'cashPauseCompete' : 'cashPaused')
+    : speed === 0 ? t('cashPaused') : t('cashPause');
   const title = onCredit ? t('cashCreditTitle') : t(limit > 0 ? 'cashCreditGoneTitle' : 'cashOutTitle');
   const body = onCredit
     ? t('cashCreditBody').replace('{left}', money(left)).replace('{limit}', money(limit))
     : t('cashOutBody').replace('{n}', String(waiting));
-  setHtml(cashAlertEl, `<strong>${title}</strong> ${esc(body)} ${esc(pause)} ${esc(t('cashSellHint'))}`);
+  setHtml(cashAlertEl, `<strong>${title}</strong> ${esc(body)} ${esc(pause)} ${assistance() === 'guided' ? esc(t('cashSellHint')) : ''}`);
 }
 
 function renderPanels(force = false) {
+  $('#advanced-open').hidden = !game.rules.advanced;
   const now = performance.now();
   if (!force && now - lastPanelUpdate < 250) return;
   lastPanelUpdate = now;
@@ -612,20 +651,21 @@ function renderPanels(force = false) {
   noticeMilestones();
   noticeReturns();
   const k = kpis(game, data);
-  displayedBottleneckId = k.bottleneckId;
-  const bottleneck = k.bottleneckId ? Object.values(game.entities).find((e) => e.id === k.bottleneckId) : undefined;
+  const guided = assistance() === 'guided';
+  displayedBottleneckId = guided ? k.bottleneckId : null;
   const counts = new Map<Entity['status'], number>();
   for (const e of Object.values(game.entities)) {
-    const kind = data.machines[e.type].kind;
-    // Transport units and sales docks have no operating-status simulation.
-    if (hasFacing(e.type) || kind === 'seller') continue;
+    if (!isStation(e)) continue;
     counts.set(e.status, (counts.get(e.status) ?? 0) + 1);
   }
   renderCashAlert(counts.get('noCash') ?? 0);
   const statusOrder: Entity['status'][] = ['broken', 'blocked', 'noCash', 'starved', 'working', 'idle', 'off'];
-  const statuses = statusOrder.filter(status => counts.has(status)).map(status =>
-    `<span class="kpi-state status-${status}">${esc(statusName(status))} <b>${counts.get(status)}</b></span>`
-  ).join('');
+  const statuses = statusOrder.filter(status => counts.has(status)).map(status => {
+    const content = `${esc(statusName(status))} <b>${counts.get(status)}</b>`;
+    return guided
+      ? `<button class="kpi-state status-${status}" data-station-status="${status}" title="${tr('Find next matching station','尋找下一台符合狀態的機台')}">${content}</button>`
+      : `<span class="kpi-state status-${status}">${content}</span>`;
+  }).join('');
   const signed = (v: number) => `<span class="${v < 0 ? 'neg' : v > 0 ? 'pos' : ''}">${money(v)}</span>`;
   const money_: [string, string][] = [
     [t('revenue'), money(k.revenue)],
@@ -647,10 +687,14 @@ function renderPanels(force = false) {
   }
   const flow: [string, string][] = [
     [t('throughput'), `${k.throughputPerMin.toFixed(1)} ${t('perMin')}`],
-    [t('wip'), `${k.wip} / ${k.wipAvg.toFixed(1)}`],
-    [t('lead'), `${k.avgLeadSec.toFixed(1)} s`],
-    [t('bottleneck'), bottleneck ? `<span class="kpi-warn">${esc(machineName(bottleneck.type))}</span>` : t('noBottleneck')],
+    [game.rules.advanced ? tr('On site now / mean','廠內存貨 目前／平均') : t('wip'), `${k.wip} / ${k.wipAvg.toFixed(2)}`],
+    ...(game.rules.advanced ? [[tr('In process / finished','在製品／成品'), `${k.wip-(game.market?.stock.length ?? 0)} / ${game.market?.stock.length ?? 0}`] as [string,string]] : []),
+    [t('lead'), k.throughputPerMin ? `${k.avgLeadSec.toFixed(2)} s` : '—'],
   ];
+  if (guided) {
+    const station = Object.values(game.entities).find(e => e.id === displayedBottleneckId);
+    flow.push([t('bottleneck'), station ? `<span class="kpi-warn">${esc(machineName(station.type))} · ${Math.round(station.util * 100)}%</span>` : t('noBottleneck')]);
+  }
   // Quality: shown whenever the game has defects, so players can follow the cost of quality.
   const qs = game.stats;
   const showQuality = !!game.rules.defects || (game.rules.defectRate ?? 0) > 0 || qs.defectsMade + qs.defectsShipped + qs.defectsCaught > 0;
@@ -664,15 +708,20 @@ function renderPanels(force = false) {
   }
   const dl = (rows: [string, string][]) => `<dl>${rows.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join('')}</dl>`;
   const tile = (label: string, value: string, cls = '') => `<div class="kpi-tile ${cls}"><span>${label}</span><b>${value}</b></div>`;
-  setHtml(kpiEl, `<header class="kpi-overview">
+  const focused = document.activeElement instanceof HTMLButtonElement && kpiEl.contains(document.activeElement)
+    ? document.activeElement.dataset : undefined;
+  if (!pointerDownInPanel || force) setHtml(kpiEl, `<header class="kpi-overview">
     <div class="kpi-heading"><h2 id="factory-heading">${t('kpis')}</h2>
       <div class="kpi-clock"><span>${t('elapsed')}</span> <b>${clock(k.minutes * 60)}</b></div></div>
     <div class="kpi-tiles">${tile(t('cash'), money(k.cash), k.cash < 0 ? 'neg' : '')}${
     mode.kind !== 'level' ? tile(t('rp'), Math.floor(k.rp).toString()) : tile(t('throughput'), `${k.throughputPerMin.toFixed(1)}<small>${t('perMin')}</small>`)}</div></header>`
     + (statuses ? `<section class="kpi-group kpi-states"><h3>${t('factoryStatus')}</h3><div>${statuses}</div></section>` : '')
+    + (guided && statuses ? heatControls(heatMode) : '')
     + `<section class="kpi-group kpi-finance"><h3>${t('kpiMoney')}</h3>${dl(money_)}</section>`
-    + `<section class="kpi-group kpi-flow"><h3>${t('kpiFlow')}</h3>${dl(flow)}</section>`
+    + `<section class="kpi-group kpi-flow"><h3>${t('kpiFlow')}</h3>${dl(flow)}<p class="muted small kpi-note">${t(guided ? 'flowNote' : 'flowData')}</p></section>`
     + (showQuality ? `<section class="kpi-group kpi-quality" title="${esc(t('defectRateInfo'))}"><h3>${t('kpiQuality')}</h3>${dl(quality)}<p class="muted small kpi-note"><span class="defect-dot"></span>${t('defectDotNote')}</p></section>` : ''));
+  if (focused?.heat) kpiEl.querySelector<HTMLButtonElement>(`[data-heat="${focused.heat}"]`)?.focus({preventScroll:true});
+  if (focused?.stationStatus) kpiEl.querySelector<HTMLButtonElement>(`[data-station-status="${focused.stationStatus}"]`)?.focus({preventScroll:true});
   renderInspector();
   if (mode.kind !== 'level') {
     renderResearchButton();
@@ -730,7 +779,7 @@ function runCostLabel(def: MachineDef): string {
 function specHtml(type: string): string {
   const def = data.machines[type];
   return `<div class="spec"><div class="insp-head">${swatchHtml(type, 34)}<div><strong>${esc(machineName(type))}</strong>
-      <div class="muted">${t('size')} ${sizeLabel(type)} · ${money(def.cost)}${runCostLabel(def)}</div></div></div>
+      <div class="muted">${t('size')} ${sizeLabel(type)} · ${money(machineCost(game, def))}${runCostLabel(def)}</div></div></div>
     ${specBody(type)}</div>`;
 }
 
@@ -757,11 +806,13 @@ let dockMarketItem: string | null = null;
 /** What a machine type does: its recipes or rates, without the heading. */
 function specBody(type: string, level = 1, sixSigma = false): string {
   const def = data.machines[type];
-  const perMin = (ticks: number, n = 1) => ((60 * data.tickRate) / ticks) * n;
+  const capacity = (cells: number) => qtyText(releaseCapacity(game, data, def, level, cells));
   const rows: string[] = [];
   if (def.kind === 'extractor') {
-    const rate = perMin(def.extractTicks ?? 10);
-    rows.push(`<p>${t('specExtractor').replace('{n}', rate.toFixed(0)).replace('{max}', (rate * dimsOf(data, type, 0).w * dimsOf(data, type, 0).h).toFixed(0))}</p>`);
+    const { w, h } = dimsOf(data, type, 0);
+    rows.push(`<p>${t('specExtractor').replace('{n}', capacity(1)).replace('{max}', capacity(w * h))}</p>`);
+  } else if (def.kind === 'purchaser') {
+    rows.push(`<p>${t(assistance() === 'guided' ? 'spec_purchaser' : 'purchaseData').replace('{max}', capacity(1))}</p>`);
   } else if (def.kind === 'converter' && def.recipes) {
     for (const id of def.recipes) {
       const r = data.recipes[id];
@@ -771,7 +822,7 @@ function specBody(type: string, level = 1, sixSigma = false): string {
       const rates = productionRates(game, data, type, level, r, sixSigma);
       const locked = !game.rules.allowed && !isUnlocked(game, r.research) ? ` <span class="muted">(${t('requires')}: ${esc(researchName(r.research!))})</span>` : '';
       rows.push(`<div class="recipe"><div>${ins} → ${outs}${locked}</div>
-        <div class="muted">${rates.seconds.toFixed(1)} s · ${t('grossCapacity')} ${rates.gross.toFixed(1)}${t('perMin')} · ${t('goodCapacity')} ${rates.good.toFixed(1)}${t('perMin')}</div><div class="small">${prices}</div></div>`);
+        <div class="muted">${rates.seconds.toFixed(1)} s${assistance() === 'exam' ? '' : ` · ${t('grossCapacity')} ${rates.gross.toFixed(1)}${t('perMin')} · ${t('goodCapacity')} ${rates.good.toFixed(1)}${t('perMin')}`}</div><div class="small">${prices}</div></div>`);
     }
   } else {
     rows.push(`<p>${t(`spec_${def.kind}`)}</p>`);
@@ -779,6 +830,16 @@ function specBody(type: string, level = 1, sixSigma = false): string {
   if (def.kind === 'converter' || def.kind === 'extractor') rows.push(`<p class="muted small">${t('specUpgrade')}</p>`);
   if (def.kind === 'converter' && defectRateOf(game, type) > 0) rows.push(`<p class="muted small">${t('sixSigmaUnlock')}</p>`);
   return rows.join('');
+}
+
+function workingTime(e: Entity) {
+  return `${((e.times?.working ?? 0) / data.tickRate).toFixed(1)} ${t('sec')}`;
+}
+
+function machineTimeHtml(e: Entity) {
+  if (assistance() === 'exam') return `<div class="row"><span>${t('workingTime')}</span><span>${workingTime(e)}</span></div>`;
+  const percent = Math.round(e.util * 100);
+  return `<div class="row"><span>${t('util')}</span><span>${percent}%</span></div><div class="bar"><span style="width:${percent}%"></span></div>`;
 }
 
 /** How a placed machine is doing right now: status, load, what it holds. */
@@ -790,7 +851,13 @@ function statusHtml(e: Entity): string {
   }
   if (def.kind === 'converter' || def.kind === 'extractor' || def.kind === 'inspector' || def.kind === 'purchaser') {
     parts.push(`<div class="row"><span>${t('status')}</span><span class="status-${e.status}">${statusName(e.status)}${e.status === 'broken' ? ` (${Math.ceil(e.brokenTicks / data.tickRate)} s)` : ''}</span></div>`);
-    parts.push(`<div class="row"><span>${t('util')}</span><span>${Math.round(e.util * 100)}%</span></div><div class="bar"><span style="width:${Math.round(e.util * 100)}%"></span></div>`);
+    if (game.rules.advanced) {
+      if (def.kind === 'converter' && !e.staffed) parts.push(`<p class="warn">${tr('No operator assigned','尚未分派操作員')}</p>`);
+      const stopped = e.setupTicks || e.serviceTicks;
+      if (stopped) parts.push(`<div class="row">${e.setupTicks ? tr('Setup','換線整備') : tr('Maintenance','設備維護')}<b>${Math.ceil(stopped/data.tickRate)} s</b></div>`);
+      if (e.inbound?.length) parts.push(`<div class="row">${tr('In transit','在途訂單')}<b>${e.inbound.length}</b></div>`);
+    }
+    parts.push(machineTimeHtml(e));
     parts.push(`<div class="row"><span>${t('speed')}</span><span>×${machineSpeed(game, data, e).toFixed(2)}</span></div>`);
   }
   if (def.kind === 'extractor') {
@@ -802,7 +869,7 @@ function statusHtml(e: Entity): string {
   }
   if (def.kind === 'purchaser') {
     parts.push(`<div class="row"><span>${t('buying')}</span><span>${e.recipe ? `${itemIconHtml(e.recipe, 16)} ${esc(itemName(e.recipe))}` : t('nothing')}</span></div>`);
-    if (e.recipe) parts.push(`<div class="row"><span>${t('purchasePrice')}</span><span>${moneyExact(purchasePrice(data, e.recipe))} ${t('perUnit')}</span></div>`, marketHtml(e.recipe));
+    if (e.recipe) parts.push(`<div class="row"><span>${t('purchasePrice')}</span><span>${moneyExact(supplierPrice(data, e.recipe, e.express))} ${t('perUnit')}</span></div>`, marketHtml(e.recipe));
   }
   if (def.kind === 'converter' && e.recipe) {
     const rec = data.recipes[e.recipe];
@@ -812,7 +879,7 @@ function statusHtml(e: Entity): string {
     const outs = Object.entries(rec.outputs).map(([it, n]) => `<span class="chip">${itemIconHtml(it, 16)} ${n} ${esc(itemName(it))}</span>`).join('');
     parts.push(`<div class="recipe"><div><span class="muted">${t('input')}</span> ${ins}</div><div><span class="muted">${t('output')}</span> ${outs}
       <span class="muted">· ${t('prodCycle').replace('{s}', rates.seconds.toFixed(1))} · ${t('outBuffer')} ${e.outBuf.length}</span></div></div>`);
-    parts.push(`<div class="row"><span>${t('grossCapacity')}</span><span>${rates.gross.toFixed(1)}${t('perMin')}</span></div>
+    if (assistance() !== 'exam') parts.push(`<div class="row"><span>${t('grossCapacity')}</span><span>${rates.gross.toFixed(1)}${t('perMin')}</span></div>
       <div class="row"><span>${t('goodCapacity')}</span><span>${rates.good.toFixed(1)}${t('perMin')}</span></div>`);
     for (const item of Object.keys(rec.outputs)) parts.push(marketHtml(item));
   }
@@ -821,7 +888,7 @@ function statusHtml(e: Entity): string {
     const item = dockMarketItem;
     const options = Object.keys(data.items).map(id => `<option value="${id}" ${id === item ? 'selected' : ''}>${esc(itemName(id))}</option>`).join('');
     parts.push(`<label class="field">${t('marketItem')}<select id="dock-market-item">${options}</select></label>`,
-      marketHtml(item), `<p class="muted small">${t('marketPacing')}</p>`);
+      marketHtml(item), `<p class="muted small">${t(assistance() === 'guided' ? 'marketPacing' : 'marketData')}</p>`);
   }
   if (def.kind === 'converter') {
     const rate = defectRateOf(game, e.type, e.level, e.sixSigma);
@@ -836,7 +903,7 @@ function statusHtml(e: Entity): string {
   }
   if (def.kind === 'lab') {
     parts.push(`<div class="row"><span>${t('status')}</span><span class="status-${e.status}">${statusName(e.status)}</span></div>`);
-    parts.push(`<div class="row"><span>${t('util')}</span><span>${Math.round(e.util * 100)}%</span></div><div class="bar"><span style="width:${Math.round(e.util * 100)}%"></span></div>`);
+    parts.push(machineTimeHtml(e));
     parts.push(`<div class="row"><span>${t('labWaiting')}</span><span>${e.inBuf.any?.length ?? 0}</span></div>`);
     const now = labRates(data, def, e.level);
     parts.push(`<div class="row"><span>${t('labBase')}</span><span>${now.rpPerMin} RP${t('perMin')} · ${money(now.costPerMin)}${t('perMin')}</span></div>`);
@@ -892,10 +959,11 @@ function quickStatus(e: Entity): string {
     return `${t(`route_${kind}_${e.mode}`)} · ${t('queuedUnits').replace('{n}', String(queued))}`;
   }
   let detail = '';
-  if (e.status === 'starved' && kind === 'converter' && e.recipe) {
+  if (assistance() === 'guided' && e.status === 'starved' && kind === 'converter' && e.recipe) {
     const missing = Object.entries(data.recipes[e.recipe].inputs).filter(([id, n]) => (e.inBuf[id]?.length ?? 0) < n);
     detail = missing.map(([id]) => esc(itemName(id))).join(', ');
   } else if (e.status === 'broken') detail = `${Math.ceil(e.brokenTicks / data.tickRate)} s`;
+  else if (assistance() === 'exam') detail = `${t('workingTime')} ${workingTime(e)}`;
   else if (e.status === 'working') detail = `${t('util')} ${Math.round(e.util * 100)}%`;
   return `<span class="status-${e.status}">${statusName(e.status)}</span>${detail ? ` · ${detail}` : ''}`;
 }
@@ -923,13 +991,19 @@ function upgradeControls(e: Entity, def: MachineDef): string {
     if (e.sixSigma) return `<strong>${t('sixSigmaActive')}</strong>`;
     const current = defectRateOf(game, e.type, e.level);
     if (def.kind !== 'converter' || current <= SIX_SIGMA_RATE) return '';
-    const cost = upgradeCost(def, e.level);
+    const cost = upgradeCost(def, e.level, game);
     const affordable = game.cash >= cost && game.rp >= SIX_SIGMA_RP;
     const perMillion = (rate: number) => (rate * 1_000_000).toLocaleString(getLang() === 'zh' ? 'zh-TW' : 'en-US', { maximumFractionDigits: 1 });
     return `<div class="upgrade-offer"><button data-act="six-sigma" ${affordable ? '' : 'disabled'}>${t('sixSigma')} · ${money(cost)} + ${SIX_SIGMA_RP} RP</button>
       <span>${t('projectYield').replace('{from}', perMillion(current)).replace('{to}', perMillion(SIX_SIGMA_RATE))}</span></div>`;
   }
-  const button = `<button data-act="upgrade">${t('upgrade')} ${money(upgradeCost(def, e.level))}</button>`;
+  const button = `<button data-act="upgrade">${t('upgrade')} ${money(upgradeCost(def, e.level, game))}</button>`;
+  if (assistance() !== 'guided') return button;
+  if (def.kind === 'extractor' || def.kind === 'purchaser') {
+    const cells = def.kind === 'extractor' ? extractorSource(game,data,e).cells : 1;
+    const capacity = (level:number) => qtyText(releaseCapacity(game,data,def,level,cells));
+    return `<div class="upgrade-offer">${button}<span>${t('grossCapacity')} · ${capacity(e.level)} → ${capacity(e.level+1)}${t('perMin')}</span></div>`;
+  }
   if (def.kind !== 'converter' || !e.recipe) return button;
   const recipe = data.recipes[e.recipe];
   const levels = [e.level, e.level + 1];
@@ -988,18 +1062,19 @@ function renderInspector() {
   const parts: string[] = [];
   if (def.kind === 'purchaser') {
     const floor = game.floors.find((f) => e.y >= f.y0 && e.y < f.y0 + f.height)?.id ?? 1;
-    const opts = purchasable(data, floor).map((it) => `<option value="${it}" ${it === e.recipe ? 'selected' : ''}>${esc(itemName(it))} · ${moneyExact(purchasePrice(data, it))}</option>`);
+    const opts = purchasable(data, floor).map((it) => `<option value="${it}" ${it === e.recipe ? 'selected' : ''}>${esc(itemName(it))} · ${moneyExact(supplierPrice(data, it, e.express))}</option>`);
     parts.push(`<label class="field">${t('purchaseItem')}<select id="purchase-select"><option value="" ${e.recipe ? '' : 'selected'}>${t('purchaseNone')}</option>${opts.join('')}</select>
       <span class="muted small">${t('purchaseInfo')}</span></label>`);
   }
   if (def.kind === 'extractor' || def.kind === 'purchaser') {
-    // The release limit runs from 1 per minute up to the extractor's own capacity; there is no "unlimited".
-    const cap = Math.max(1, Math.floor(extractorCapacity(game, data, e)));
+    // Reserve the last slider position for full speed, even for fractional capacity.
+    const capacity = extractorCapacity(game, data, e);
+    const cap = Math.max(1, Math.ceil(capacity));
     const value = Math.min(cap, e.rateLimit ?? cap);
     parts.push(`<label class="field">${t('releaseLimit')}
-      <span class="inline rate"><input id="rate-range" type="range" min="1" max="${cap}" step="1" value="${value}">
-      <output id="rate-out">${rateLabel(value, cap)}</output></span></label>
-      <p class="muted small">${t(def.kind === 'purchaser' ? 'releaseRangeDock' : 'releaseRange').replace('{max}', String(cap))}</p>`);
+      <span class="inline rate"><input id="rate-range" type="range" min="1" max="${cap}" data-capacity="${capacity}" step="1" value="${value}">
+      <output id="rate-out">${rateLabel(value, capacity)}</output></span></label>
+      <p class="muted small">${t(assistance() !== 'guided' ? 'releaseData' : def.kind === 'purchaser' ? 'releaseRangeDock' : 'releaseRange').replace('{max}', qtyText(capacity))}</p>`);
   }
   if (def.kind === 'converter' && def.recipes) {
     const recipes = def.recipes.filter((r) => game.rules.allowed || isUnlocked(game, data.recipes[r].research));
@@ -1015,7 +1090,7 @@ function renderInspector() {
     const opts = [`<option value="" ${e.bufferCap === null ? 'selected' : ''}>${t('bufferDefault')} (${dflt})</option>`];
     for (let n = min; n <= MAX_BUFFER; n++) opts.push(`<option value="${n}" ${e.bufferCap === n ? 'selected' : ''}>${n}</option>`);
     parts.push(`<label class="field">${t('bufferSize')}<select id="buffer-select">${opts.join('')}</select>
-      <span class="muted small">${t('bufferInfo')}</span></label>`);
+      <span class="muted small">${t(assistance() === 'guided' ? 'bufferInfo' : 'bufferData')}</span></label>`);
   }
   if (def.kind === 'splitter' || def.kind === 'merger') {
     const modes = ROUTE_MODES[def.kind];
@@ -1083,7 +1158,7 @@ function portGridHtml(e: Entity, room: number, max = 34): { html: string } {
 }
 
 function rateLabel(v: number, cap: number): string {
-  return v >= cap ? `${cap}${t('perMin')} (${t('fullCapacity')})` : `${v}${t('perMin')}`;
+  return v >= cap ? `${qtyText(cap)}${t('perMin')} (${t('fullCapacity')})` : `${v}${t('perMin')}`;
 }
 
 /** The on/off switch of a machine that has one; empty for belts, splitters, mergers and sales docks. */
@@ -1153,7 +1228,14 @@ let sellBarKey = '';
 /** The bar over the board: confirm an area sale, or undo the last sale. */
 function renderSellBar() {
   let html = '';
-  if (sellPending) {
+  if (blueprint) {
+    const hint = blueprint === 'select' ? tr('Drag across the machines to copy.', '拖曳選取要複製的機台。')
+      : blueprint.pieces.length + tr(' pieces · Level 1 · ', ' 件 · 等級 1 · ') + money(blueprint.cost)
+        + tr(' · Select the top-left destination.', ' · 選擇新位置的左上角。');
+    html = `<span>${esc(hint)}</span>
+      ${pasteAt ? `<button data-sell="paste" class="primary">${tr('Paste', '貼上')}</button>` : ''}
+      <button data-sell="exit">${t('cancel')}</button>`;
+  } else if (sellPending) {
     const list = entitiesIn(sellPending);
     const total = list.reduce((n, e) => n + refundOf(data, e), 0);
     const ask = list.length === 1 ? t('sellOneAsk').replace('{name}', machineName(list[0].type)) : t('sellAreaAsk').replace('{n}', String(list.length));
@@ -1176,6 +1258,7 @@ function renderSellBar() {
   sellBarKey = html + near;
   sellBarEl.innerHTML = html;
   sellBarEl.hidden = !html;
+  sellBarEl.classList.toggle('copying', !!blueprint);
   sellBarEl.classList.toggle('warn', !!sellPending || sellMode);
   // A sale question sits beside what it would sell; other notices stay at the top of the board.
   sellBarEl.classList.toggle('near', !!sellPending);
@@ -1246,7 +1329,8 @@ function hasFacing(type: string): boolean {
 
 sellBarEl.addEventListener('click', (ev) => {
   const what = (ev.target as HTMLElement).closest<HTMLButtonElement>('button[data-sell]')?.dataset.sell;
-  if (what === 'confirm' && sellPending) sellArea(sellPending);
+  if (what === 'paste') confirmPaste();
+  else if (what === 'confirm' && sellPending) sellArea(sellPending);
   else if (what === 'cancel') sellPending = null;
   else if (what === 'exit') setSellMode(false);
   else if (what === 'undo') act({ type: 'undoSell' });
@@ -1332,7 +1416,7 @@ function renderResearch() {
   if (!researchOpen) return;
   const msIds = Object.keys(data.milestones).filter((id) => tierAllowed(game, milestoneTier(data, id)));
   const open = msIds.filter((id) => !game.milestones.includes(id));
-  const key = `${getLang()}|${game.rules.maxTier}|${Math.floor(game.rp)}|${game.researched.join(',')}|${game.milestones.join(',')}|${open.map(milestoneValue).join(',')}|${labRpPerMin()}`;
+  const key = `${getLang()}|${assistance()}|${game.rules.maxTier}|${Math.floor(game.rp)}|${game.researched.join(',')}|${game.milestones.join(',')}|${open.map(milestoneValue).join(',')}|${labRpPerMin()}`;
   if (key === researchKey) {
     if (researchInfo?.startsWith('i:')) refreshMarket(researchEl, researchInfo.slice(2));
     return;
@@ -1403,7 +1487,7 @@ let researchInfo: string | null = null;
 function machineInfoHtml(type: string): string {
   const def = data.machines[type];
   return `<div class="insp-head">${swatchHtml(type, 30)}<div><strong>${esc(machineName(type))}</strong>
-      <div class="muted small">${t('size')} ${sizeLabel(type)} · ${money(def.cost)}${runCostLabel(def)}</div></div></div>
+      <div class="muted small">${t('size')} ${sizeLabel(type)} · ${money(machineCost(game, def))}${runCostLabel(def)}</div></div></div>
     ${frameHtml(t('whatItDoes'), specBody(type), 'about')}`;
 }
 
@@ -1415,7 +1499,7 @@ function itemInfoHtml(item: string): string {
   const ing = (r: Record<string, number>) => Object.entries(r).map(([i, n]) => `${itemIconHtml(i, 16)} ${n} ${esc(itemName(i))}`).join(' + ');
   const made = rec && m
     ? `<div class="recipe"><div>${ing(rec.inputs)} → ${ing(rec.outputs)}</div>
-        <div class="muted">${machineIconHtml(m.id, 16)} ${esc(machineName(m.id))} · ${t('prodCycle').replace('{s}', qtyText(cycleSeconds(data, rec)))}</div></div>`
+        <div class="muted">${machineIconHtml(m.id, 16)} ${esc(machineName(m.id))} · ${t('baseCycle').replace('{s}', qtyText(cycleSeconds(data, rec)))}</div></div>`
     : `<p>${esc(t('prodRaw').replace('{p}', money(it.buyPrice ?? it.price)))}</p>`;
   const users = Object.values(data.recipes).filter((r) => r.inputs[item]);
   const used = users.length
@@ -1545,7 +1629,7 @@ function prodNodeHtml(item: string, qty: number | null, depth: number): string {
   if (rec) {
     const m = machineFor(data, rec.id);
     const out = rec.outputs[item];
-    how = `${m ? `${machineIconHtml(m.id, 16)} ${esc(machineName(m.id))} · ` : ''}${t('prodCycle').replace('{s}', qtyText(cycleSeconds(data, rec)))}${out > 1 ? ` · ${t('prodGives').replace('{n}', String(out))}` : ''}`;
+    how = `${m ? `${machineIconHtml(m.id, 16)} ${esc(machineName(m.id))} · ` : ''}${t('baseCycle').replace('{s}', qtyText(cycleSeconds(data, rec)))}${out > 1 ? ` · ${t('prodGives').replace('{n}', String(out))}` : ''}`;
   } else how = esc(t('prodRaw').replace('{p}', money(it.buyPrice ?? it.price)));
   const row = `<span class="pt-row${lock ? ' pt-locked' : ''}">${qtyHtml}${itemIconHtml(item, 20)}<b>${esc(itemName(item))}</b>
     <span class="pt-how">${how}</span>${lock ? `<span class="pt-lock">${LOCK_SVG} ${esc(researchName(lock))}</span>` : ''}</span>`;
@@ -1556,7 +1640,7 @@ function prodNodeHtml(item: string, qty: number | null, depth: number): string {
 
 function renderProd() {
   if (!prodOpen || !prodItem) return;
-  const key = `${getLang()}|${game.rules.maxTier}|${game.researched.join(',')}|${prodItem}`;
+  const key = `${getLang()}|${assistance()}|${game.rules.maxTier}|${game.researched.join(',')}|${prodItem}`;
   if (key === prodKey) {
     refreshMarket(prodEl, prodItem);
     return;
@@ -1589,19 +1673,19 @@ function renderProd() {
       ${itemIconHtml(id, 44)}
       <div><h3 class="pt-title">${esc(itemName(id))}</h3>
         <div data-live-market>${marketHtml(id)}</div>
-        <div class="pt-facts">${rec && m ? `<span>${t('prodFinal')}: ${machineIconHtml(m.id, 16)} <b>${esc(machineName(m.id))}</b> · ${t('prodCycle').replace('{s}', qtyText(cycleSeconds(data, rec)))}</span>` : ''}</div>
+        <div class="pt-facts">${rec && m ? `<span>${t('prodFinal')}: ${machineIconHtml(m.id, 16)} <b>${esc(machineName(m.id))}</b> · ${t('baseCycle').replace('{s}', qtyText(cycleSeconds(data, rec)))}</span>` : ''}</div>
         ${lock ? `<p class="pt-lock">${LOCK_SVG} ${esc(t('prodNeeds').replace('{r}', researchName(lock)))}</p>` : ''}
       </div>
     </div>
-    <p class="pt-note">${t('marketPacing')}</p>
+    <p class="pt-note">${t(assistance() === 'guided' ? 'marketPacing' : 'marketData')}</p>
     <section><h3 class="pt-sub">${t('prodTreeHead')}<span class="pt-tools"><button data-prod-expand="1">${t('expandAll')}</button><button data-prod-expand="0">${t('collapseAll')}</button></span></h3>
       <ul class="pt-tree">${prodNodeHtml(id, null, 0)}</ul></section>
-    <section><h3 class="pt-sub">${t('prodTotalsHead')}</h3>
+    ${assistance() === 'guided' ? `<section><h3 class="pt-sub">${t('prodTotalsHead')}</h3>
       <div class="pt-table-wrap"><table class="pt-table"><thead><tr><th>${t('prodItem')}</th><th class="num">${t('prodQty')}</th><th>${t('prodMadeOn')}</th><th class="num">${t('prodMachineTime')}</th></tr></thead><tbody>${rows}</tbody></table></div>
       <dl class="pt-money"><dt>${t('prodRawCost')}</dt><dd>${moneyExact(b.rawCost)}</dd><dt>${t('prodSalePrice')}</dt><dd>${money(it.price)}</dd><dt>${t('prodMargin')}</dt><dd><b>${moneyExact(it.price - b.rawCost)}</b></dd></dl>
     </section>
     <section><h3 class="pt-sub">${t('prodByMachine')}</h3><div class="pt-chips">${byMachine}</div>
-      <p class="pt-note">${t('prodNote')}</p></section>`;
+      <p class="pt-note">${t('prodNote')}</p></section>` : ''}`;
   prodEl.innerHTML = `<header class="rs-head">
       <h2 id="prod-title">${t('prodTree')}</h2>
       <p class="pt-intro muted">${t('prodIntro')}</p>
@@ -1636,6 +1720,19 @@ quickEl.addEventListener('click', handlePanelClick);
 $('#side-panel').addEventListener('click', handlePanelClick);
 function handlePanelClick(ev: MouseEvent) {
   const el = ev.target as HTMLElement;
+  const guide = el.closest<HTMLButtonElement>('button[data-station-status], button[data-heat]');
+  if (guide && assistance() === 'guided') {
+    pointerDownInPanel = false;
+    const { stationStatus, heat } = guide.dataset;
+    if (stationStatus) {
+      const e = nextStation(game, stationStatus, selected ? getEntity(game, selected.x, selected.y) : undefined);
+      if (e) locate(e);
+    } else if (heat === 'off' || heat === 'utilisation' || heat === 'congestion') {
+      heatMode = heat;
+      renderPanels(true);
+    }
+    return;
+  }
   const cb = el.closest<HTMLButtonElement>('button[data-complete]');
   if (cb && mode.kind === 'compete') {
     pointerDownInPanel = false;
@@ -1731,7 +1828,7 @@ $('#side-panel').addEventListener('input', (ev) => {
   const el = ev.target as HTMLInputElement;
   if (el.id !== 'rate-range') return;
   const out = document.getElementById('rate-out');
-  if (out) out.textContent = rateLabel(Number(el.value), Number(el.max));
+  if (out) out.textContent = rateLabel(Number(el.value), Number(el.dataset.capacity));
 });
 
 $('#side-panel').addEventListener('change', (ev) => {
@@ -1874,7 +1971,7 @@ canvas.addEventListener('wheel', (ev) => {
   else zoomAt(ev.clientX - r.left, ev.clientY - r.top, Math.exp(-ev.deltaY * (ev.ctrlKey ? 0.01 : 0.0015)));
 }, { passive: false });
 
-function cellAt(ev: MouseEvent | PointerEvent): { x: number; y: number } | null {
+function cellAt(ev: { clientX: number; clientY: number }): { x: number; y: number } | null {
   const r = canvas.getBoundingClientRect();
   const x = Math.floor((ev.clientX - r.left - originX) / cell);
   const y = Math.floor((ev.clientY - r.top - originY) / cell);
@@ -1933,7 +2030,7 @@ function beltSpeedNow(): number {
 
 function advanceBeltAnimation(dt: number) {
   if (overlayOpen || document.hidden || reducedMotion.matches) return;
-  const rate = mode.kind === 'compete' ? Number(mode.room?.status === 'running') : speed;
+  const rate = mode.kind === 'compete' ? Number(mode.room?.status === 'running' && mode.room.pausedAt === undefined) : speed;
   beltPhase = (beltPhase + dt * rate * data.tickRate * beltSpeedNow() / (data.beltTicks * 2)) % 1;
 }
 
@@ -2325,6 +2422,7 @@ function drawMachine(e: Entity, bottleneckId: number | null, of?: Entity) {
       drawArrow(ax, ay, p.dir, cell * 0.15, '#2b3138');
     }
   }
+  if (heatMode !== 'off' && assistance() === 'guided') drawHeat(ctx, e, heatMode, px, py, pw, ph);
   if (e.id === bottleneckId) {
     ctx.lineWidth = 3;
     ctx.strokeStyle = css('--bad');
@@ -2388,7 +2486,7 @@ function placementOk(o: { x: number; y: number; w: number; h: number }): boolean
   if (!cells.every(free)) return false;
   if (def.kind === 'extractor' && !cells.some((c) => game.deposits[c.y * game.width + c.x])) return false;
   if (def.kind === 'purchaser' && purchasable(data, band.id).length === 0) return false;
-  return game.cash >= def.cost;
+  return game.cash >= machineCost(game, def);
 }
 
 function drawWall(ctx: CanvasRenderingContext2D, px: number, py: number) {
@@ -2666,10 +2764,31 @@ function drawLockedAreas(ctx: CanvasRenderingContext2D, floorId: number) {
 
 /** Red marks on the machines the sell tool would sell. */
 function drawSellPreview() {
-  if (!sellMode && !sellPending) return;
+  if (!sellMode && !sellPending && !blueprint) return;
+  if (blueprint && blueprint !== 'select') {
+    const at = pasteAt ?? hover;
+    if (!at) return;
+    ctx.save();
+    ctx.fillStyle = ctx.strokeStyle = css('--accent');
+    ctx.lineWidth = 2;
+    ctx.font = 'bold ' + Math.max(10, cell * 0.62) + 'px system-ui';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const e of blueprint.pieces) {
+      const { w, h } = dimsOf(data, e.type, e.dir);
+      const x = originX + (at.x + e.x) * cell, y = originY + (at.y + e.y) * cell;
+      ctx.globalAlpha = 0.3;
+      ctx.fillRect(x, y, w * cell, h * cell);
+      ctx.globalAlpha = 1;
+      ctx.strokeRect(x + 1, y + 1, w * cell - 2, h * cell - 2);
+      ctx.fillText('→↓←↑'[e.dir], x + w * cell / 2, y + h * cell / 2);
+    }
+    ctx.restore();
+    return;
+  }
   const r = sellPending ?? (sellDrag ? dragRect(sellDrag) : hover ? { x: hover.x, y: hover.y, w: 1, h: 1 } : null);
   if (!r) return;
-  const bad = css('--bad');
+  const bad = css(blueprint ? '--accent' : '--bad');
   ctx.fillStyle = bad;
   for (const e of entitiesIn(r)) {
     const { w, h } = dimsOf(data, e.type, e.dir);
@@ -2784,8 +2903,10 @@ canvas.addEventListener('pointerdown', (ev) => {
   const c = cellAt(ev);
   if (ev.pointerType !== 'mouse' && c) hover = c;
   // Presses that do not build or sell wait to see whether they are a tap or a slide.
+  // With a machine in hand (other than a belt, where dragging lays the line) a press that slides
+  // pans the view too, for the mouse as well as for touch; one that does not slide places it.
   const slides = ev.button === 1 || ev.button === 2
-    || (ev.button === 0 && !sellMode && (!tool || (ev.pointerType !== 'mouse' && data.machines[tool].kind !== 'conveyor')));
+    || (ev.button === 0 && !sellMode && blueprint !== 'select' && (!tool || data.machines[tool].kind !== 'conveyor'));
   if (slides) {
     gesture = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, panning: ev.button === 1, button: ev.button, type: ev.pointerType, c };
     return;
@@ -2809,7 +2930,7 @@ function inspectMachine(e: Entity | undefined, showCard = false) {
 function pressAt(ev: { button: number; pointerType: string }, c: { x: number; y: number }) {
   if (ev.button === 2) {
     // Right-click exits the sell tool before handling other machine controls.
-    if (sellMode) {
+    if (sellMode || blueprint) {
       setSellMode(false);
       return;
     }
@@ -2830,7 +2951,12 @@ function pressAt(ev: { button: number; pointerType: string }, c: { x: number; y:
     sellPending = null;
     renderPanels(true);
   }
-  if (sellMode) {
+  if (blueprint && blueprint !== 'select') {
+    pasteAt = c;
+    renderPanels(true);
+    return;
+  }
+  if (sellMode || blueprint === 'select') {
     sellPending = null;
     sellDrag = { x0: c.x, y0: c.y, x1: c.x, y1: c.y };
     return;
@@ -2877,44 +3003,95 @@ canvas.addEventListener('pointermove', (ev) => {
       gesture.x = ev.clientX;
       gesture.y = ev.clientY;
       canvas.classList.add('panning');
+      // Keep the machine preview under the mouse while the floor slides beneath it.
+      if (ev.pointerType === 'mouse') hover = cellAt(ev);
       return;
     }
   }
+  if (dragging || sellDrag) edgePointer = { id: ev.pointerId, x: ev.clientX, y: ev.clientY };
   hover = cellAt(ev);
+  dragOver(hover);
+});
+
+/** Extends a belt line or a sell area to the cell under the pointer. */
+function dragOver(c: { x: number; y: number } | null) {
   if (sellDrag) {
-    if (hover) {
-      sellDrag.x1 = hover.x;
-      sellDrag.y1 = hover.y;
+    if (c) {
+      sellDrag.x1 = c.x;
+      sellDrag.y1 = c.y;
     }
     return;
   }
-  if (!dragging || !hover || !lastDrag || !tool) return;
-  if (hover.x === lastDrag.x && hover.y === lastDrag.y) return;
-  const dx = hover.x - lastDrag.x;
-  const dy = hover.y - lastDrag.y;
-  if (Math.abs(dx) + Math.abs(dy) !== 1) {
-    lastDrag = hover;
-    return;
+  if (!dragging || !c || !lastDrag || tool !== 'conveyor') return;
+  // Pointer events (including edge scrolling) may skip several cells. Follow
+  // the segment in grid-crossing order, taking one axis at a time at corners.
+  const dx = c.x - lastDrag.x, dy = c.y - lastDrag.y;
+  const nx = Math.abs(dx), ny = Math.abs(dy);
+  let x = 0, y = 0;
+  while (x < nx || y < ny) {
+    const horizontal = (2 * x + 1) * ny <= (2 * y + 1) * nx;
+    const dir: Dir = horizontal ? (dx > 0 ? 0 : 2) : (dy > 0 ? 1 : 3);
+    const next: { x: number; y: number } = { x: lastDrag.x + DX[dir], y: lastDrag.y + DY[dir] };
+    if (!extendBelt(lastDrag, next, dir)) break;
+    lastDrag = next;
+    if (horizontal) x++;
+    else y++;
   }
-  const dir: Dir = dx === 1 ? 0 : dy === 1 ? 1 : dx === -1 ? 2 : 3;
+}
+
+function extendBelt(from: { x: number; y: number }, to: { x: number; y: number }, dir: Dir): boolean {
+  const target = getEntity(game, to.x, to.y);
+  if (!target) {
+    if (!placeAt(to, dir)) return false;
+    dragPlaced.add(`${to.x},${to.y}`);
+  }
   // Point the previous conveyor toward the new cell so the line connects. Dragging across
   // existing belts lays the new line over them. Only the belt the drag starts on keeps its
   // direction when it already leads somewhere (a branch), and the belt it ends on is never
   // turned (a merge).
-  const prev = getEntity(game, lastDrag.x, lastDrag.y);
+  const prev = getEntity(game, from.x, from.y);
   const ahead = prev ? getEntity(game, prev.x + DX[prev.dir], prev.y + DY[prev.dir]) : undefined;
-  const atStart = !!dragStart && lastDrag.x === dragStart.x && lastDrag.y === dragStart.y;
+  const atStart = !!dragStart && from.x === dragStart.x && from.y === dragStart.y;
   const mayTurn = prev && prev.type === 'conveyor' && (dragPlaced.has(`${prev.x},${prev.y}`) || !atStart || !ahead);
   // Turn with actions (not a direct edit) so that a competition server sees the same change.
   for (let i = 0; i < 3 && mayTurn && prev.dir !== dir; i++) {
-    if (!act({ type: 'rotate', x: prev.x, y: prev.y })) break;
+    if (!act({ type: 'rotate', x: prev.x, y: prev.y })) return false;
   }
   toolDir = dir;
-  if (!getEntity(game, hover.x, hover.y) && placeAt(hover, dir)) dragPlaced.add(`${hover.x},${hover.y}`);
-  lastDrag = hover;
-});
+  // A machine can receive the line, but the drag cannot build through it.
+  return !target || target.type === 'conveyor';
+}
+
+/** Where the pointer laying belts or marking a sale area is, for scrolling at the board's edge. */
+let edgePointer: { id: number; x: number; y: number } | null = null;
+const EDGE_ZONE = 48;
+const EDGE_SPEED = 720;
+
+/**
+ * While a belt line or a sale area is dragged, holding the pointer near the edge of the board
+ * scrolls the view that way, so the drag can go on past the screen (a one-finger slide is busy
+ * laying the belt, so it cannot pan).
+ */
+function edgeScroll(dt: number) {
+  if (!edgePointer || (!dragging && !sellDrag) || !pointers.has(edgePointer.id) || pointers.size !== 1) {
+    edgePointer = null;
+    return;
+  }
+  const r = canvas.getBoundingClientRect();
+  const zone = Math.min(EDGE_ZONE, r.width * 0.12, r.height * 0.12);
+  const push = (inside: number) => (inside >= zone ? 0 : Math.min(1, (zone - inside) / zone));
+  const vx = push(edgePointer.x - r.left) - push(r.right - edgePointer.x);
+  const vy = push(edgePointer.y - r.top) - push(r.bottom - edgePointer.y);
+  if (!vx && !vy) return;
+  panBy(vx * EDGE_SPEED * dt, vy * EDGE_SPEED * dt);
+  const c = cellAt({ clientX: edgePointer.x, clientY: edgePointer.y });
+  hover = c;
+  dragOver(c);
+}
+
 function endPointer(ev: PointerEvent, cancelled: boolean) {
   pointers.delete(ev.pointerId);
+  if (edgePointer?.id === ev.pointerId) edgePointer = null;
   if (pointers.size < 2) pinch = null;
   canvas.classList.remove('panning');
   const g = gesture && gesture.id === ev.pointerId ? gesture : null;
@@ -2931,7 +3108,16 @@ function endPointer(ev: PointerEvent, cancelled: boolean) {
   if (!d || cancelled) return;
   const r = dragRect(d);
   const list = entitiesIn(r);
-  if (!list.length) return;
+  if (blueprint === 'select' && mode.kind === 'free') {
+    if (!list.length) return toast(tr('Select at least one machine.', '請至少選取一台設備。'));
+    if (list.some(e => floorAt(game, e.y)?.id !== viewFloor)) {
+      return toast(tr('Copy elevators on their departure floor.', '請在貨梯的出發樓層複製。'));
+    }
+    blueprint = copyBlueprint(game, data, list);
+    renderPanels(true);
+    return;
+  }
+  if (!sellMode || !list.length) return;
   if (r.w * r.h > MAX_SELL_AREA) toast(errorText('Area too large.'));
   // Belts alone sell at once (Undo is in the bar). Any other machine is shown first, with its
   // refund, and sold only on confirmation.
@@ -2945,7 +3131,7 @@ canvas.addEventListener('pointerleave', (ev) => {
 });
 
 window.addEventListener('keydown', (ev) => {
-  if (catchUpDialog.open || document.querySelector('.cancel-competition-dialog[open]')) return;
+  if ($<HTMLDialogElement>('#ops').open || catchUpDialog.open || document.querySelector('.cancel-competition-dialog[open]')) return;
   if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLSelectElement) return;
   // Let Space activate focused buttons and disclosures before applying the pause shortcut.
   if (ev.key === ' ' && ev.target instanceof Element && ev.target.matches('.controls-guide summary, #inspector summary, #inspector button, #machine-quick button')) return;
@@ -3006,7 +3192,7 @@ window.addEventListener('keydown', (ev) => {
     } else if (editingOutput && selected && !sellPending) {
       editingOutput = false;
       renderPanels(true);
-    } else if (sellPending || sellMode || tool || selected || selectedZone) {
+    } else if (sellPending || sellMode || blueprint || tool || selected || selectedZone) {
       tool = null;
       selected = null;
       selectedZone = null;
@@ -3019,6 +3205,11 @@ window.addEventListener('keydown', (ev) => {
       if (isBelt(e)) sellBelts({ x: e.x, y: e.y, w: 1, h: 1 });
       else askSell({ x: e.x, y: e.y, w: 1, h: 1 });
     }
+  } else if ((ev.key === 'b' || ev.key === 'B') && !ev.metaKey && !ev.ctrlKey && !ev.repeat) {
+    toggleBlueprint();
+  } else if (ev.key === 'Enter' && pasteAt) {
+    ev.preventDefault();
+    confirmPaste();
   } else if (ev.key === 'Enter' && sellPending) {
     sellArea(sellPending);
   } else if (ev.key === 'x' || ev.key === 'X') {
@@ -3034,9 +3225,9 @@ window.addEventListener('keydown', (ev) => {
   } else if (ev.key === 'PageUp' || ev.key === 'PageDown') {
     ev.preventDefault();
     setViewFloor(viewFloor + (ev.key === 'PageUp' ? 1 : -1));
-  } else if (ev.key === ' ') {
+  } else if (ev.key === ' ' && mode.kind !== 'compete' && !ev.repeat) {
     ev.preventDefault();
-    setSpeed(speed === 0 ? 1 : 0);
+    setSpeed(speed === 0 ? resumeSpeed : 0);
   }
 });
 
@@ -3044,8 +3235,25 @@ function updateFreeRate() {
   freeClock.setRate(mode.kind === 'free' && gameShown && !overlayOpen && !pageAway ? speed * data.tickRate : 0);
 }
 
+const customSpeed = $<HTMLInputElement>('#custom-speed');
+customSpeed.onchange = () => {
+  if (customSpeed.validity.valid) setSpeed(customSpeed.valueAsNumber);
+  else {
+    customSpeed.value = String(resumeSpeed);
+    toast(customSpeed.title);
+  }
+};
+customSpeed.onkeydown = ev => {
+  if (ev.key === 'Escape') customSpeed.value = String(resumeSpeed);
+  if (ev.key === 'Enter' || ev.key === 'Escape') customSpeed.blur();
+};
+
 function setSpeed(s: number) {
+  if (mode.kind === 'compete') return;
   speed = s;
+  if (s > 0) resumeSpeed = s;
+  customSpeed.value = String(resumeSpeed);
+  customSpeed.parentElement!.classList.toggle('running', s > 0 && ![1,2,4].includes(s));
   updateFreeRate();
   document.querySelectorAll<HTMLButtonElement>('[data-speed]').forEach((b) => b.classList.toggle('active', Number(b.dataset.speed) === s));
 }
@@ -3053,10 +3261,37 @@ document.querySelectorAll<HTMLButtonElement>('[data-speed]').forEach((b) => (b.o
 
 // ---------- modes ----------
 
+function locate(e: Entity) {
+  const floor = game.floors.find(f=>e.y>=f.y0 && e.y<f.y0+f.height);
+  if (!floor || overlayOpen) return;
+  setViewFloor(floor.id);
+  tool = null;
+  touchAim = null;
+  setSellMode(false);
+  inspectMachine(e);
+  const { w, h } = dimsOf(data, e.type, e.dir);
+  camCx = e.x + w/2;
+  camCy = e.y - floor.y0 + h/2;
+  applyCamera();
+  renderPanels(true);
+  $('#selection-panel').scrollIntoView({block:'nearest'});
+}
+
+function analyse(controls = false) {
+  if (mode.kind==='compete' && !mode.room) return;
+  openOps({ get state(){ return game; }, access:assistance(), locate, controls, act,
+    ended:overlayOpen, free:mode.kind==='free' });
+}
+$('#ops-open').onclick = () => analyse();
+$('#advanced-open').onclick = () => analyse(true);
+
 function resetView() {
+  heatMode = 'off';
   selected = null;
   tool = null;
   sellMode = false;
+  blueprint = null;
+  pasteAt = null;
   canvas.classList.remove('selling');
   sellPending = null;
   sellDrag = null;
@@ -3091,23 +3326,67 @@ let pendingTier = 1;
 let pendingMaxTier = highestTier;
 let pendingDefectRate: number = DEFAULT_DEFECT_RATE;
 let pendingCreditLimit: number = DEFAULT_CREDIT_LIMIT;
+let pendingAdvanced = false;
 
-function startFree(fresh: boolean) {
-  leaveCompete();
-  mode = { kind: 'free' };
-  const saved = fresh ? null : loadSave();
-  freeClock.reset();
-  const maxTier = Math.min(pendingMaxTier, maxStartTier(pendingMap, data));
-  game = saved ?? startAtTier(createGame(pendingMap, 1, { defectRate: pendingDefectRate, creditLimit: pendingCreditLimit, maxTier }), data, Math.min(pendingTier, maxTier));
-  closeOverlay();
-  setSpeed(1);
-  resetView();
-  advanceFreePlay();
-  save();
+function showSaveError(raw: string | null | undefined) {
+  openOverlay(`<h2>${t('continueFree')} · ${slotName(slots.selected)}</h2>
+    <p role="alert">${t(typeof raw === 'string' ? 'unreadableSave' : 'missingSave')}</p>
+    <div class="actions">${typeof raw === 'string' ? `<button data-recover-save>${t('downloadOriginal')}</button>` : ''}
+      <button data-menu="menu" class="primary">${t('backToMenu')}</button></div>`);
+  overlayKind = 'confirmNew';
+  if (typeof raw === 'string') {
+    const slot = slots.selected;
+    $('[data-recover-save]').onclick = () => downloadSave(raw, slot);
+  }
+}
+
+function startFree(fresh: boolean, slot = slots.selected) {
+  if (!fresh && gameShown && mode.kind === 'free' && slot === slots.active) return closeOverlay();
+  let next: GameState;
+  if (fresh) {
+    const maxTier = Math.min(pendingMaxTier, maxStartTier(pendingMap, data));
+    next = startAtTier(createGame(pendingMap, 1, { ...(pendingAdvanced && {advanced:true}), defectRate: pendingDefectRate, creditLimit: pendingCreditLimit, maxTier }), data, Math.min(pendingTier, maxTier));
+  } else {
+    const raw = slots.read(slot);
+    if (typeof raw !== 'string') return showSaveError(raw);
+    try {
+      next = decodeFreeSave(raw);
+      rebuildOccupancy(next, data);
+    } catch {
+      return showSaveError(raw);
+    }
+  }
+  openFactory(next, slot);
+}
+
+function openFactory(next: GameState, slot: FreeSlot, source: 'game' | 'importMenu' | 'importToolbar' = 'game') {
+  const enter = () => {
+    leaveCompete();
+    slots.activate(slot);
+    mode = { kind: 'free' };
+    freeClock.reset();
+    game = next;
+    closeOverlay();
+    if (source !== 'importToolbar') setSpeed(1);
+    resetView();
+    advanceFreePlay();
+    save();
+    if (source !== 'game') toast(t('saveLoaded'));
+  };
+  if (slot !== slots.active && !save()) {
+    openOverlay(`<p role="alert">${t('slotUnsaved').replace('{slot}', slotName(slots.active))}</p>
+      <div class="actions"><button data-export-unsaved>${t('exportSave')}</button>
+      <button data-switch-unsaved class="danger">${t('slotDiscard')}</button>
+      <button data-menu="menu" class="primary">${t('cancel')}</button></div>`);
+    overlayKind = 'confirmNew';
+    $('[data-export-unsaved]').onclick = () => downloadSave(serialize(game));
+    $('[data-switch-unsaved]').onclick = enter;
+  } else enter();
 }
 
 function closeOverlay() {
   overlayOpen = false;
+  if (mode.kind === 'free') slots.selected = slots.active;
   overlayKind = 'other';
   gameShown = true;
   updateFreeRate();
@@ -3116,6 +3395,7 @@ function closeOverlay() {
 }
 
 function openOverlay(html: string, wide = false) {
+  $<HTMLDialogElement>('#ops').close();
   overlayOpen = true;
   updateFreeRate();
   if (researchOpen) setResearchOpen(false);
@@ -3132,7 +3412,7 @@ function currentGameHtml(): string {
       <p class="muted small">${t('compEndHint')}</p></div>
       <div class="actions"><button data-menu="leave-comp">${t('leaveComp')}</button></div></section>`;
   }
-  const what = mode.kind === 'level' ? `${t('practicePath')} · ${mode.level.number} ${esc(loc(mode.level.title))}` : `${t('freePlay')} · ${esc(mapNameOf(game.mapId))}`;
+  const what = mode.kind === 'level' ? `${t('practicePath')} · ${mode.level.number} ${esc(loc(mode.level.title))}` : `${t('freePlay')} · ${slotName(slots.active)} · ${esc(mapNameOf(game.mapId))}`;
   const range = mode.kind === 'free' ? ` · ${esc(tierRangeText(game.rules.startTier, game.rules.maxTier))}` : '';
   return `<section class="game-now"><div><strong>${what}</strong><p class="muted small">${t('elapsed')} ${clock(game.tick / data.tickRate)}${range}</p></div>
     <div class="actions"><button data-menu="ask-restart">${t('restartGame')}</button>
@@ -3149,7 +3429,7 @@ function confirmGameAction(kind: 'restart' | 'end') {
   const text = kind === 'restart'
     ? t(mode.kind === 'level' ? 'restartAskLevel' : 'restartAskFree')
     : t(mode.kind === 'level' ? 'endAskLevel' : 'endAskFree');
-  openOverlay(`<h2>${t(kind === 'restart' ? 'restartGame' : 'endGame')}?</h2><p>${text}</p>
+  openOverlay(`<h2>${t(kind === 'restart' ? 'restartGame' : 'endGame')}?${mode.kind === 'free' ? ' · ' + slotName(slots.active) : ''}</h2><p>${text}</p>
     <div class="actions"><button data-menu="${kind === 'restart' ? 'do-restart' : 'do-end'}" class="danger">${t(kind === 'restart' ? 'restartGame' : 'endGame')}</button>
       <button data-menu="menu" class="primary">${t('cancel')}</button></div>`);
   overlayKind = 'confirmNew';
@@ -3164,33 +3444,52 @@ function showFreeSummary() {
     [t('revenue'), money(k.revenue)],
     [t('profit'), money(k.profit)],
     [t('throughput'), `${k.throughputPerMin.toFixed(1)} ${t('perMin')}`],
-    [t('lead'), `${k.avgLeadSec.toFixed(1)} s`],
+    [t('lead'), k.throughputPerMin ? `${k.avgLeadSec.toFixed(2)} s` : '—'],
   ];
   if (game.stats.made > 0 && (game.rules.defectRate ?? 0) > 0) {
     rows.push([t('firstPassYield'), `${(100 * (1 - game.stats.defectsMade / game.stats.made)).toFixed(1)}%`]);
     rows.push([t('returnedByCustomers'), `${game.stats.defectsShipped} · ${money(-game.stats.returnsCost)}`]);
     rows.push([t('removedByInspection'), String(game.stats.defectsCaught)]);
   }
-  openOverlay(`<header class="modal-head"><div><p class="muted">${t('freePlay')} · ${esc(mapNameOf(game.mapId))}</p><h1>${t('gameEnded')}</h1></div></header>
+  openOverlay(`<header class="modal-head"><div><p class="muted">${t('freePlay')} · ${slotName(slots.active)} · ${esc(mapNameOf(game.mapId))}</p><h1>${t('gameEnded')}</h1></div></header>
     <dl class="kpis summary">${rows.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join('')}</dl>
-    <div class="actions"><button data-menu="new" class="primary">${t('newGame')}</button><button data-menu="menu">${t('backToMenu')}</button></div>`);
+    <div class="actions"><button data-menu="analysis">${opsTitle()}</button><button data-menu="new" class="primary">${t('newGame')}</button><button data-menu="menu">${t('backToMenu')}</button></div>`);
   gameShown = false;
 }
 
-function showMenu() {
-  // Save only a game that has been played.
-  if (gameShown) save();
-  const savedFactory = hasSave();
+function slotSummary(slot: FreeSlot): string {
+  const raw = slots.read(slot);
+  if (raw === undefined) return t('slotUnknown');
+  if (raw === null) return t('slotEmpty');
+  try {
+    // Read labels without migrating or allocating game grids from untrusted metadata.
+    const saved = JSON.parse(raw);
+    if (saved?.version !== 1 || typeof saved.mapId !== 'string' || !Number.isInteger(saved.tick)
+      || saved.tick < 0 || !saved.entities || !saved.stats) return t('slotUnreadable');
+    return `${mapNameOf(saved.mapId)} · ${clock(saved.tick / data.tickRate)}`;
+  } catch {
+    return t('slotUnreadable');
+  }
+}
+
+function showMenu(message = '') {
+  if (!save() && !message) message = t('saveFailed');
+  const savedFactory = typeof slots.read() === 'string';
+  const options = FREE_SLOTS.map(slot =>
+    `<option value="${slot}" ${slots.selected === slot ? 'selected' : ''}>${slotName(slot)} · ${esc(slotSummary(slot))}</option>`).join('');
   openOverlay(`
     <header class="modal-head menu-masthead"><div><h1>${t('title')}</h1><p class="muted">${t('subtitle')}</p></div>
       <div class="actions">${gameShown ? `<button data-menu="resume" class="primary">${t('backToGame')} <kbd>Esc</kbd></button>` : ''}
       ${iconPackPicker()}
       <button data-menu="lang">${getLang() === 'en' ? '中文' : 'English'}</button></div></header>
     ${gameShown ? currentGameHtml() : ''}
+    ${message ? `<p class="warn" role="alert">${esc(message)}</p>` : ''}
     <div class="mode-grid">
       ${menuCard('free', 'freePlay', 'freePlayIntro', 'assembly_bench',
-        `${savedFactory ? `<button data-menu="continue" class="mode-primary">${t('continueFree')}</button>` : ''}
-         <button data-menu="new"${savedFactory ? '' : ' class="mode-primary"'}>${t('newGame')}</button>`)}
+        `<label class="save-slot">${t('saveSlot')} <select data-save-slot>${options}</select></label>
+         ${savedFactory ? `<button data-menu="continue" class="mode-primary">${t('continueFree')}</button>` : ''}
+         <button data-menu="new"${savedFactory ? '' : ' class="mode-primary"'}>${t('newGame')}</button>
+         <button data-menu="import">${t('importSave')}</button>`)}
       ${menuCard('join', 'joinComp', 'joinGameIntro', 'sales_dock',
         `<button data-menu="join-game" class="mode-primary">${t('join')}</button>`)}
       ${menuCard('host', 'hostComp', 'hostGameIntro', 'final_line',
@@ -3297,11 +3596,12 @@ function showMapChooser() {
   const credits = CREDIT_LIMIT_CHOICES.map((c) => `<button data-credit-limit="${c}" class="${c === pendingCreditLimit ? 'active' : ''}" aria-pressed="${c === pendingCreditLimit}">${c > 0 ? money(c) : t('creditOff')}</button>`).join('');
   const tiers = data.startTiers.map(({ tier }) => `<button data-tier="${tier}" class="${tier === pendingTier ? 'active' : ''}" aria-pressed="${tier === pendingTier}" ${tier > pendingMaxTier ? 'disabled' : ''}>${esc(tierName(tier))}</button>`).join('');
   const maxTiers = data.startTiers.map(({ tier }) => `<button data-max-tier="${tier}" class="${tier === pendingMaxTier ? 'active' : ''}" aria-pressed="${tier === pendingMaxTier}" ${tier < pendingTier ? 'disabled' : ''}>${esc(tierName(tier))}</button>`).join('');
-  openOverlay(`<header class="modal-head"><h2>${t('chooseMap')}</h2><button data-menu="menu">${t('back')} <kbd>Esc</kbd></button></header>
+  openOverlay(`<header class="modal-head"><h2>${t('chooseMap')} · ${slotName(slots.selected)}</h2><button data-menu="menu">${t('back')} <kbd>Esc</kbd></button></header>
     <div class="field tier-pick">${t('startTier')} <div class="seg" role="group" aria-label="${t('startTier')}">${tiers}</div><p class="muted small">${esc(tierAbout(pendingTier))}</p></div>
     <div class="field tier-pick">${t('maxTier')} <div class="seg" role="group" aria-label="${t('maxTier')}">${maxTiers}</div><p class="muted small">${t('maxTierInfo')}</p></div>
     <div class="field tier-pick">${t('defectRate')} <div class="seg">${defects}</div><p class="muted small">${esc(t('defectRateInfo'))}</p></div>
     <div class="field tier-pick">${t('creditLimit')} <div class="seg">${credits}</div><p class="muted small">${esc(t('creditLimitInfo'))}</p></div>
+    ${advancedChoice(pendingAdvanced)}
     <ul class="level-list">${cards}</ul>`, true);
   overlayKind = 'confirmNew';
 }
@@ -3309,9 +3609,11 @@ function showMapChooser() {
 /** Ask before a new game replaces the saved factory or leaves a competition. */
 function confirmNewGame() {
   const inComp = mode.kind === 'compete' && gameShown;
-  if (!hasSave() && !inComp) return startFree(true);
-  openOverlay(`<h2>${t('newGameAsk')}</h2>
-    <p>${t(inComp ? 'newGameLeavesComp' : 'newGameReplaces')}</p>
+  const occupied = slots.read() !== null || (gameShown && mode.kind === 'free' && slots.selected === slots.active);
+  if (!occupied && !inComp) return startFree(true);
+  openOverlay(`<h2>${t('newGameAsk')} · ${slotName(slots.selected)}</h2>
+    ${occupied ? `<p>${t('newGameReplaces')}</p>` : ''}
+    ${inComp ? `<p>${t('newGameLeavesComp')}</p>` : ''}
     <div class="actions"><button data-menu="new-confirm" class="danger">${t('newGameConfirm')}</button>
       <button data-menu="menu" class="primary">${t('cancel')}</button></div>`);
   overlayKind = 'confirmNew';
@@ -3332,9 +3634,10 @@ function showDebrief(endedEarly = false) {
     ${frameHtml(t('resultTarget'), levelGoalRows(level, progress))}
     ${won ? `<p class="muted">${t('timeUsed')} ${clock(progress.finishTick / data.tickRate)} · ${t('spent')} ${money(game.stats.buildCost)}</p>
       <ul class="star-rules">${rules.map((r, i) => `<li class="${starEarned(i) ? 'got' : ''}">★ ${esc(r)}</li>`).join('')}</ul>` : ''}
+    ${lessonFeedback(game,level,progress)}
     <section class="debrief"><h2>${t('whatYouLearned')}: ${esc(loc(level.concept))}</h2><p>${esc(loc(level.debrief))}</p></section>
     <div class="actions">
-      <button data-menu="retry">${t('retry')}</button>
+      <button data-menu="analysis">${opsTitle()}</button><button data-menu="retry">${t('retry')}</button>
       ${won && nextIdx < LEVELS.length ? `<button data-menu="next" class="primary">${t('next')}</button>` : ''}
       <button data-menu="menu">${t('backToMenu')}</button></div>`);
 }
@@ -3437,14 +3740,25 @@ overlayEl.addEventListener('input', (ev) => {
   const form = target.form;
   if (form?.dataset.form === 'join' && target.name === 'code') void previewRoom(form);
   if (form?.dataset.form !== 'host') return;
-  if (target.name === 'scoring') updateScoringFields(form);
+  if (target.name === 'assistance') updateAssistanceInfo(form);
+  if (target.name === 'scoring' || target.name === 'manufacturedOnly') {
+    updateScoringFields(form);
+    updateTierFields(form);
+  }
   if (target.name === 'startTier' || target.name === 'maxTier') updateTierFields(form);
   updateTeamFields(form);
   updateLayoutFields(form);
 });
 
 overlayEl.addEventListener('change', (ev) => {
+  const field = ev.target as HTMLInputElement;
+  if (field.name === 'advanced' && !field.form) pendingAdvanced = field.checked;
   const sel = ev.target as HTMLSelectElement;
+  if (sel.dataset.saveSlot !== undefined) {
+    slots.select(sel.value);
+    showMenu();
+    return;
+  }
   if (sel.dataset.iconPack !== undefined) {
     setIconPack(sel.value);
     renderPalette();
@@ -3494,8 +3808,10 @@ overlayEl.addEventListener('click', (ev) => {
       return showMenu();
     case 'join-game': return showJoinGame();
     case 'host-game': return showHostSetup();
+    case 'analysis': return analyse();
     case 'practice': return showPracticeMenu();
     case 'continue': return startFree(false);
+    case 'import': return $('#file-import').click();
     case 'new': return showMapChooser();
     case 'new-confirm': return startFree(true);
     case 'resume': return closeOverlay();
@@ -3508,10 +3824,12 @@ overlayEl.addEventListener('click', (ev) => {
       pendingMaxTier = game.rules.maxTier ?? highestTier;
       pendingDefectRate = game.rules.defectRate ?? 0;
       pendingCreditLimit = game.rules.creditLimit ?? 0;
-      return startFree(true);
+      pendingAdvanced = game.rules.advanced ?? false;
+      return startFree(true, slots.active);
     case 'do-end':
       if (mode.kind === 'level') return showDebrief(true);
-      clearSave();
+      if (!slots.clear()) return showMenu(t('slotClearFailed'));
+      slots.selected = slots.active;
       return showFreeSummary();
     case 'leave-comp':
       leaveCompete();
@@ -3555,6 +3873,11 @@ overlayEl.addEventListener('click', (ev) => {
     case 'host-replace':
       if (hostView?.room?.status === 'cancelled') showHostSetup(hostView.room);
       return;
+    case 'host-pause':
+    case 'host-resume':
+      endArmed = 0;
+      hostView?.net.send({ t: b.dataset.menu === 'host-pause' ? 'pause' : 'resume' });
+      return;
     case 'host-end':
       if (Date.now() - endArmed < 3000) hostView?.net.send({ t: 'end' });
       else {
@@ -3577,35 +3900,47 @@ $('#btn-lang').onclick = () => {
 // New game opens the map choice; the next step asks before the current factory is replaced.
 $('#btn-new').onclick = () => {
   save();
+  slots.selected = slots.active;
   showMapChooser();
 };
 
-$('#btn-export').onclick = () => {
-  const blob = new Blob([serialize(game)], { type: 'application/json' });
+function downloadSave(raw: string, slot = slots.active) {
+  const blob = new Blob([raw], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = `factory-ops-save-${new Date().toISOString().slice(0, 10)}.json`;
+  a.download = `factory-ops-save-${slot === 1 ? '' : 'slot-' + slot + '-'}${new Date().toISOString().slice(0, 10)}.json`;
   a.click();
   URL.revokeObjectURL(a.href);
-};
+}
+$('#btn-export').onclick = () => downloadSave(serialize(game));
 $<HTMLInputElement>('#file-import').onchange = async (ev) => {
   const input = ev.target as HTMLInputElement;
   const f = input.files?.[0];
   if (!f) return;
+  input.value = '';
+  const fromMenu = overlayKind === 'menu';
+  const slot = fromMenu ? slots.selected : slots.active;
+  const current = game;
   try {
     const saved = decodeFreeSave(await f.text());
     rebuildOccupancy(saved, data);
-    game = saved;
-    freeClock.reset();
-    updateFreeRate();
-    if (mode.kind === 'free') advanceFreePlay();
-    resetView();
-    save();
-    toast(t('saveLoaded'));
+    // A file read may finish after another factory has opened.
+    if (current !== game || (fromMenu ? overlayKind !== 'menu' || slots.selected !== slot : overlayOpen)) return;
+    const occupied = slots.read(slot) !== null || (gameShown && mode.kind === 'free' && slots.active === slot);
+    const inComp = gameShown && mode.kind === 'compete';
+    const load = () => openFactory(saved, slot, fromMenu ? 'importMenu' : 'importToolbar');
+    if (!occupied && !inComp) return load();
+    openOverlay(`<h2>${t('importSave')} · ${slotName(slot)}</h2>
+      ${occupied ? `<p>${t('newGameReplaces')}</p>` : ''}
+      ${inComp ? `<p>${t('newGameLeavesComp')}</p>` : ''}
+      <div class="actions"><button data-import-confirm class="danger">${t('importSave')}</button>
+      <button data-menu="${fromMenu ? 'menu' : 'resume'}" class="primary">${t('cancel')}</button></div>`);
+    overlayKind = 'confirmNew';
+    $('[data-import-confirm]').onclick = load;
   } catch {
-    toast(t('badSave'));
+    if (fromMenu && overlayKind === 'menu') showMenu(t('badSave'));
+    else toast(t('badSave'));
   }
-  input.value = '';
 };
 
 // ---------- competition: player ----------
@@ -3615,13 +3950,13 @@ function competeTargetTick(): number {
   const r = mode.room;
   if (r.status !== 'running') return game.tick;
   const end = Math.round((r.durationSec * 1000) / TICK_MS);
-  return Math.max(0, Math.min(end, Math.floor((Date.now() + serverOffset - r.startedAt) / TICK_MS)));
+  return Math.max(0, Math.min(end, Math.floor(((r.pausedAt ?? Date.now() + serverOffset) - r.startedAt) / TICK_MS)));
 }
 
 function roomTimeLeft(r: RoomInfo, offset = serverOffset): number {
   if (r.status === 'lobby') return r.durationSec;
   if (r.status === 'ended' || r.status === 'cancelled') return 0;
-  return Math.max(0, r.durationSec - (Date.now() + offset - r.startedAt) / 1000);
+  return Math.max(0, r.durationSec - ((r.pausedAt ?? Date.now() + offset) - r.startedAt) / 1000);
 }
 
 function requestSync() {
@@ -3653,7 +3988,7 @@ function onCompeteMessage(m: ServerMsg) {
       const tierChanged = (s.rules.startTier ?? 1) !== (game.rules.startTier ?? 1);
       game = s;
       if (mode.seat.campaignCode && mode.room?.mission) {
-        mode.snapshotDelivered = s.stats.sold[mode.room.mission.item] ?? 0;
+        mode.snapshotDelivered = missionDelivered(s.stats, mode.room.mission);
       }
       mode.factoryReady = true;
       mode.sent.clear();
@@ -3787,6 +4122,8 @@ function leaveCompete() {
   if (mode.kind === 'compete') {
     clearTimeout(mode.boardPoll);
     mode.net.close();
+    // Until the next game is ready, the room snapshot must never be autosaved as Free Play.
+    gameShown = false;
     mode = { kind: 'free' };
   }
 }
@@ -3810,12 +4147,17 @@ function tierRangeText(start = 1, max = highestTier): string {
   return t('tierRange').replace('{start}', String(start)).replace('{max}', String(max));
 }
 
-function competitionBrief(room: Pick<RoomInfo, 'mission' | 'durationSec' | 'startTier' | 'maxTier'>): string {
+function scoringRule(mode = 'worth'): string {
+  return mode === 'worth' ? t('openFactoryRule') : t('scoreRule_' + mode).replace('{n}', String(MIN_GOOD_SALES));
+}
+
+function competitionBrief(room: Pick<RoomInfo, 'mission' | 'scoring' | 'scenario' | 'durationSec' | 'startTier' | 'maxTier'>): string {
   const scoring = room.mission
     ? t('deliveryBrief').replace('{n}', String(room.mission.quantity))
       .replace('{item}', itemName(room.mission.item)).replace('{min}', String(room.durationSec / 60))
-    : t('openFactoryRule');
-  return `${scoring} ${tierRangeText(room.startTier, room.maxTier)}`;
+      + (room.mission.manufacturedOnly ? ' ' + t('manufacturedOnly') : '')
+    : scoringRule(room.scoring);
+  return `${scoring} ${tierRangeText(room.startTier, room.maxTier)}${scenarioBrief(room.scenario)}`;
 }
 
 function finishTime(row: BoardRow, ended: boolean): string {
@@ -3829,21 +4171,35 @@ function delivered(row: BoardRow, mission: DeliveryMission): string {
   return row.mission ? `${row.mission.delivered} / ${mission.quantity}` : '–';
 }
 
+function scoreText(row: BoardRow, mode: RoomInfo['scoring']): string {
+  if (mode === 'profit') return money(row.profit);
+  if (row.score == null) return '—';
+  return row.score.toFixed(3) + (mode === 'quality' ? '%' : '');
+}
+
 function boardTable(rows: BoardRow[], youId: string | undefined, full: boolean, room: RoomInfo | null): string {
   if (!rows.length) return `<p class="muted">${t('noPlayers')}</p>`;
   const nameHead = rows[0].teamNo !== undefined ? t('team') : t('name');
   const mission = room?.mission;
+  const custom = !mission && room?.scoring && room.scoring !== 'worth';
   const columns = mission ? [t('deliveryProgress'), t('finishTime')]
-    : full ? [t('netWorth'), t('revenue'), t('throughput'), 'WIP', t('lead')] : [t('netWorth')];
+    : full ? [t('netWorth'), t('revenue'), t('throughput')+t('perMin'), room?.scenario?.advanced ? tr('On site','廠內存貨') : 'WIP', t('lead')] : [t('netWorth')];
+  if (custom) {
+    if (!full) columns.pop();
+    columns.unshift(t('score_' + room.scoring));
+  }
+  if (full) columns.push(conditionHeading());
   const head = [t('rank'), nameHead, ...columns].map(h => `<th>${h}</th>`).join('');
   const body = rows.map((r) => {
     const cells = mission
       ? `<td>${delivered(r, mission)}</td><td>${finishTime(r, room.status === 'ended')}</td>`
-      : `<td>${money(r.netWorth)}${full ? worthDetails(r) : ''}</td>${full
-        ? `<td>${money(r.revenue)}</td><td>${r.throughputPerMin.toFixed(1)}</td><td>${r.wip}</td><td>${r.leadSec.toFixed(1)} s</td>` : ''}`;
-    return `<tr class="${r.id === youId ? 'you' : ''}"><td>${r.rank}</td><td>${rowName(r, full)}</td>${cells}</tr>`;
+      : custom && !full ? `<td>${scoreText(r, room.scoring)}</td>`
+      : `${custom ? `<td>${scoreText(r, room.scoring)}</td>` : ''}<td>${money(r.netWorth)}${full ? worthDetails(r) : ''}</td>${full
+        ? `<td>${money(r.revenue)}</td><td>${r.throughputPerMin.toFixed(1)}</td><td>${r.wip}</td><td>${r.throughputPerMin ? `${r.leadSec.toFixed(1)} s` : '—'}</td>` : ''}`;
+    return `<tr class="${r.id === youId ? 'you' : ''}"><td>${r.rank || '—'}</td><td>${rowName(r, full)}</td>${cells}${full ? `<td>${factorySnapshot(r, !!mission, money)}</td>` : ''}</tr>`;
   }).join('');
-  return `<table class="board${full ? ' full' : ''}"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+  const table = `<table class="board${full ? ' full' : ''}"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+  return full ? `${hostSummary(rows)}<div class="factory-table">${table}</div>${room?.status === 'ended' ? winningPlan(rows) : ''}` : table;
 }
 
 function ownScore(row: BoardRow | undefined, room: RoomInfo | null, snapshotDelivered?: number): string {
@@ -3854,6 +4210,11 @@ function ownScore(row: BoardRow | undefined, room: RoomInfo | null, snapshotDeli
       ${row ? `<div class="row"><span>${t('finishTime')}</span><strong>${finishTime(row, room.status === 'ended')}</strong></div>` : ''}`;
   }
   if (!row) return '';
+  if (room?.scoring && room.scoring !== 'worth') {
+    const count = row.manufacturedSold;
+    return `<div class="row"><span>${t('score_' + room.scoring)}</span><strong>${scoreText(row, room.scoring)}</strong></div>
+      ${count === undefined ? '' : `<div class="row"><span>${t('manufacturedSales')}</span><strong>${count}</strong></div>`}`;
+  }
   return `<div class="row"><span title="${t('netWorthHint')}">${t('netWorth')}</span><strong>${money(row.netWorth)}</strong></div>${worthDetails(row)}`;
 }
 
@@ -3874,26 +4235,27 @@ function renderCompetePanel() {
   const net: NetStatus = mode.net.status;
   const conn = net === 'open' || net === 'connecting' && !r ? '' : `<p class="warn">${t(net === 'failed' ? 'connFailed' : 'reconnecting')}</p>`;
   const state = !r ? '…' : r.status === 'lobby' ? t('compWaiting') : r.status === 'ended' ? t(campaign && !b?.final ? 'finalisingBoard' : 'compEnded')
-    : !mode.factoryReady ? t('waitingForFactory') : '';
+    : r.pausedAt !== undefined ? t('compPaused') : !mode.factoryReady ? t('waitingForFactory') : '';
   const you = b?.you;
   const freshness = campaignBoardFreshness(mode);
   setHtml(levelEl, `
     <div class="level-head"><span class="badge">🏁</span><div><strong>${esc(r?.title ?? t('competition'))}</strong>
       <div class="muted">${t(campaign ? 'campaignCode' : 'roomCode')} ${esc(campaign ?? mode.seat.code)}${campaign ? '' : ` · ${t('players')} ${r?.playerCount ?? '…'}`}${r && r.teamSize > 1 ? ` · ${t('teamsOf').replace('{n}', String(r.teamSize))}` : ''}</div></div></div>
     ${conn}
+    ${r ? `<p class="muted small" data-assistance="${assistance()}">${t('assistance')} · ${t('assistance_' + assistance())}</p>` : ''}
     ${state ? `<p class="brief">${state}</p>` : ''}
     ${r ? `<p class="brief">${esc(competitionBrief(r))}</p>` : ''}
-    ${r?.mission ? `<p class="muted small">${t('deliveryCounting')}</p>` : ''}
+    ${r?.mission ? `<p class="muted small">${t(r.mission.manufacturedOnly ? 'localCounting' : 'deliveryCounting')}</p>` : ''}
     ${r && r.teamSize > 1 ? playerTeamHtml(r) : ''}
     <div class="goal">
       <div class="row"><span>${t('timeLeft')}</span><strong class="${r && r.status === 'running' && roomTimeLeft(r) < 60 ? 'urgent' : ''}">${r ? clock(roomTimeLeft(r)) : '…'}</strong></div>
-      ${you ? `<div class="row"><span>${t('yourRank')}</span><strong>${you.rank} / ${b!.total}</strong></div>` : ''}
+      ${you ? `<div class="row"><span>${t('yourRank')}</span><strong>${you.rank || '—'} / ${b!.total}</strong></div>` : ''}
       ${ownScore(you, r, r?.status === 'running' ? mode.snapshotDelivered : undefined)}
     </div>
     <h3 class="board-heading">${t(campaign ? 'campaignBoard' : 'leaderboard')}${freshness}</h3>
     ${mode.boardError ? `<p class="warn">${t('boardRetry')}</p>` : ''}
     ${b ? boardTable(b.rows, b.you?.id, false, r) : freshness ? '' : `<p class="muted">${t(campaign && r?.status !== 'lobby' ? 'boardLoading' : 'compWaiting')}</p>`}
-    ${r ? `<p class="muted small">${t(r.mission ? 'deliveryRanking' : 'netWorthHint')}</p>` : ''}
+    ${r && (r.mission || !r.scoring || r.scoring === 'worth') ? `<p class="muted small">${t(r.mission ? 'deliveryRanking' : 'netWorthHint')}</p>` : ''}
     <div class="actions"><button data-act="leave">${t('leave')}</button></div>`);
 }
 
@@ -3915,9 +4277,11 @@ function showCompeteResults() {
   openOverlay(`
     <header class="modal-head"><div><p class="muted">${t('competition')} · ${esc(mode.seat.campaignCode ?? mode.seat.code)}</p><h1>${t('finalResults')}</h1></div></header>
     ${mode.room ? `<p>${esc(competitionBrief(mode.room))}</p>` : ''}
-    ${you ? `<p class="big-rank">${t('yourRank')}: <strong>${you.rank}</strong> / ${b!.total}</p><div class="goal">${ownScore(you, mode.room)}</div>` : ''}
+    ${you ? `<p class="big-rank">${t('yourRank')}: <strong>${you.rank || '—'}</strong> / ${b!.total}</p><div class="goal">${ownScore(you, mode.room)}</div>` : ''}
     ${mode.room?.mission ? `<p class="muted small">${t('deliveryRanking')}</p>` : ''}
-    ${b ? boardTable(b.rows, b.you?.id, false, mode.room) : ''}
+    ${you && b && b.final !== false && mode.room?.status === 'ended' ? finalComparison(b.rows, you, money) : ''}
+    ${b ? boardTable(b.rows, b.you?.id, false, mode.room) + winningPlan(b.rows) : ''}
+    <button data-menu="analysis">${opsTitle()}</button>
     <div class="actions"><button data-menu="menu" class="primary">${t('backToMenu')}</button></div>`);
 }
 
@@ -3992,8 +4356,15 @@ function showHostSetup(previous?: RoomInfo) {
         <form data-form="host" autocomplete="off">
         <label class="join-field">${t('compTitle')} <input name="title" maxlength="60"></label>
         <label class="inline-label">${t('eventSize')} <select name="eventSize"><option value="classroom">${t('classroom')}</option><option value="campaign">${t('campaign')}</option></select></label>
-        <label class="inline-label">${t('scoringMode')} <select name="scoring"><option value="open">${t('openFactory')}</option><option value="delivery">${t('deliveryMission')}</option></select></label>
+        <label class="inline-label">${t('assistance')} <select name="assistance" aria-describedby="assistance-info">
+          <option value="guided">${t('assistance_guided')}</option>
+          <option value="standard" selected>${t('assistance_standard')}</option>
+          <option value="exam">${t('assistance_exam')}</option>
+        </select></label>
+        <p class="muted small" id="assistance-info"></p>
+        <label class="inline-label">${t('scoringMode')} <select name="scoring">${SCORING_MODES.map(key => `<option value="${key}">${t(key === 'worth' ? 'netWorth' : 'score_' + key)}</option>`).join('')}<option value="delivery">${t('deliveryMission')}</option></select></label>
         <fieldset class="mission-fields" data-mission-fields disabled hidden>
+          <label class="inline-label"><input name="manufacturedOnly" type="checkbox"> ${t('manufacturedOnly')}</label>
           <label class="inline-label">${t('deliveryItem')} <select name="deliveryItem" required>${deliveryItems().map(id => `<option value="${id}" ${id === 'steel_sheet' ? 'selected' : ''}>${esc(itemName(id))}</option>`).join('')}</select></label>
           <label class="inline-label">${t('deliveryQuantity')} <input name="deliveryQuantity" type="number" min="1" step="1" value="100" required></label>
           <p class="muted small">${t('deliveryRanking')}</p>
@@ -4021,6 +4392,7 @@ function showHostSetup(previous?: RoomInfo) {
         <p class="muted small">${t('defectRateHostInfo')}</p>
         <label class="inline-label">${t('creditLimit')} <select name="creditLimit">${CREDIT_LIMIT_CHOICES.map((c) => `<option value="${c}" ${c === DEFAULT_CREDIT_LIMIT ? 'selected' : ''}>${c > 0 ? money(c) : t('creditOff')}</option>`).join('')}</select></label>
         <p class="muted small">${t('creditLimitInfo')}</p>
+        ${scenarioFields(previous?.scenario)}
         <label class="inline-label" hidden>${t('maxPlayers')} <input name="capacity" type="number" min="1" max="${MAX_CAMPAIGN_PLAYERS}" value="${MAX_CAMPAIGN_PLAYERS}" required disabled></label>
         <div class="team-only">
           <label class="inline-label">${t('teamCount')} <input name="teamCount" required type="number" min="2" max="${MAX_TEAMS}" value="10"></label>
@@ -4037,6 +4409,7 @@ function showHostSetup(previous?: RoomInfo) {
   if (previous) {
     const field = (name: string) => form.elements.namedItem(name) as HTMLInputElement;
     field('title').value = previous.title;
+    field('assistance').value = previous.assistance ?? 'standard';
     field('duration').value = String(previous.durationSec / 60);
     field('eventSize').value = isCampaignCode(previous.code) ? 'campaign' : 'classroom';
     field('teamSize').value = String(previous.teamSize);
@@ -4055,23 +4428,34 @@ function showHostSetup(previous?: RoomInfo) {
     field('maxTier').value = String(previous.maxTier ?? highestTier);
     field('defectRate').value = String(previous.defectRate);
     field('creditLimit').value = String(previous.creditLimit ?? 0);
+    field('scoring').value = previous.scoring ?? 'worth';
     if (previous.mission) {
+      field('manufacturedOnly').checked = !!previous.mission.manufacturedOnly;
       field('scoring').value = 'delivery';
       field('deliveryItem').value = previous.mission.item;
       field('deliveryQuantity').value = String(previous.mission.quantity);
     }
   }
+  updateAssistanceInfo(form);
   updateScoringFields(form);
   updateTeamFields(form);
   updateLayoutFields(form);
   updateTierFields(form);
 }
 
+function updateAssistanceInfo(form: HTMLFormElement) {
+  const value = (form.elements.namedItem('assistance') as HTMLSelectElement).value;
+  form.querySelector<HTMLElement>('#assistance-info')!.textContent = t('assistanceInfo_' + value);
+}
+
 function updateScoringFields(form: HTMLFormElement) {
   const fields = form.querySelector<HTMLFieldSetElement>('[data-mission-fields]')!;
-  fields.hidden = (form.elements.namedItem('scoring') as HTMLSelectElement).value !== 'delivery';
+  const scoring = (form.elements.namedItem('scoring') as HTMLSelectElement).value;
+  fields.hidden = scoring !== 'delivery';
   fields.disabled = fields.hidden;
-  form.querySelector<HTMLElement>('[data-scoring-rule]')!.textContent = t(fields.hidden ? 'openFactoryRule' : 'deliveryCounting');
+  const local = (form.elements.namedItem('manufacturedOnly') as HTMLInputElement).checked;
+  form.querySelector<HTMLElement>('[data-scoring-rule]')!.textContent = fields.hidden ? scoringRule(scoring)
+    : t(local ? 'localCounting' : 'deliveryCounting');
 }
 
 function updateTierFields(form: HTMLFormElement) {
@@ -4080,7 +4464,8 @@ function updateTierFields(form: HTMLFormElement) {
   for (const option of Array.from(start.options)) option.disabled = Number(option.value) > Number(max.value);
   for (const option of Array.from(max.options)) option.disabled = Number(option.value) < Number(start.value);
 
-  const allowed = new Set(deliveryItems(Number(max.value)));
+  const local = (form.elements.namedItem('manufacturedOnly') as HTMLInputElement).checked;
+  const allowed = new Set(deliveryItems(Number(max.value), local));
   const delivery = form.elements.namedItem('deliveryItem') as HTMLSelectElement;
   const selected = delivery.value;
   for (const option of Array.from(delivery.options)) option.disabled = !allowed.has(option.value);
@@ -4107,7 +4492,7 @@ async function previewRoom(form: HTMLFormElement) {
   let cancelled = false;
   if (!campaign && code.length !== CODE_LENGTH) return;
   try {
-    const room = await api<Pick<RoomInfo, 'title' | 'durationSec' | 'mission' | 'teamSize' | 'teamCount' | 'lobbyPick' | 'startTier' | 'maxTier' | 'status'>>(`${competitionPath(code)}/info`);
+    const room = await api<Pick<RoomInfo, 'title' | 'durationSec' | 'mission' | 'scoring' | 'scenario' | 'teamSize' | 'teamCount' | 'lobbyPick' | 'startTier' | 'maxTier' | 'status'>>(`${competitionPath(code)}/info`);
     if (!form.isConnected || normaliseCompetitionCode(input.value) !== code) return;
     if (room.status === 'cancelled') {
       cancelled = true;
@@ -4115,7 +4500,7 @@ async function previewRoom(form: HTMLFormElement) {
       return;
     }
     preview.innerHTML = `<strong>${esc(room.title)}</strong><p>${esc(competitionBrief(room))}</p>
-      ${room.mission ? `<p class="muted small">${t('deliveryCounting')}</p>` : ''}`;
+      ${room.mission ? `<p class="muted small">${t(room.mission.manufacturedOnly ? 'localCounting' : 'deliveryCounting')}</p>` : ''}`;
     teamField.hidden = campaign && (room.teamSize === 1 || !room.lobbyPick);
     teamInput.disabled = teamField.hidden;
     if (campaign && !teamField.hidden) preview.innerHTML += `<p class="muted small">${t('campaignTeams').replace('{n}', String(room.teamCount))}</p>`;
@@ -4178,8 +4563,11 @@ async function submitHost(form: HTMLFormElement) {
       ...(campaign ? { capacity: teamSize === 1 ? Number(fd.get('capacity')) : teamSize * teamCount } : {}),
       title,
       durationMin: Number(fd.get('duration')),
+      assistance: fd.get('assistance') ?? 'standard',
+      scoring: fd.get('scoring') === 'delivery' ? undefined : fd.get('scoring'),
       mission: fd.get('scoring') === 'delivery'
-        ? { item: String(fd.get('deliveryItem')), quantity: Number(fd.get('deliveryQuantity')) } : undefined,
+        ? { item: String(fd.get('deliveryItem')), quantity: Number(fd.get('deliveryQuantity')),
+          ...(fd.get('manufacturedOnly') === 'on' && { manufacturedOnly: true }) } : undefined,
       teamSize,
       teamCount,
       lobbyPick: campaign || fd.get('lobbyPick') === 'on',
@@ -4189,6 +4577,7 @@ async function submitHost(form: HTMLFormElement) {
       expansionLayout: formLayout(form),
       defectRate: Number(fd.get('defectRate') ?? DEFAULT_DEFECT_RATE),
       creditLimit: Number(fd.get('creditLimit') ?? DEFAULT_CREDIT_LIMIT),
+      scenario: readScenario(fd),
     });
     const seat: HostSeat = { code: r.code, hostKey: r.hostKey, title };
     saveHost(seat);
@@ -4313,7 +4702,7 @@ function renderHost() {
   if (!hostView) return;
   const { seat, room: r, board: b } = hostView;
   const joinUrl = `${location.origin}${location.pathname}?join=${seat.code}`;
-  const status = !r ? '…' : r.status === 'lobby' ? t('statusLobby') : r.status === 'running' ? t('statusRunning')
+  const status = !r ? '…' : r.status === 'lobby' ? t('statusLobby') : r.status === 'running' ? t(r.pausedAt === undefined ? 'statusRunning' : 'statusPaused')
     : r.status === 'cancelled' ? t('compCancelled') : t('statusEnded');
   const conn = hostView.net.status === 'open' ? '' : `<p class="warn">${t(hostView.net.status === 'failed' ? 'connFailed' : 'reconnecting')}</p>`;
   const players = r?.players ?? [];
@@ -4322,10 +4711,12 @@ function renderHost() {
     : `<p class="muted">${t('noPlayers')}</p>`;
   const teamMode = !!r && r.teamSize > 1;
   const unassigned = players.filter((p) => !p.team).length;
+  const missingSeats = r?.status === 'lobby' && teamMode ? Math.max(0, r.playerCount - (r.capacity ?? r.playerCount)) : 0;
   const buttons = !r ? '' : r.status === 'lobby'
-    ? `<button data-menu="host-start" class="primary big" ${players.length ? '' : 'disabled'}>${t(notReadyTeams(r).length ? 'forceStart' : 'startComp')}</button>
+    ? `<button data-menu="host-start" class="primary big" ${players.length && !missingSeats ? '' : 'disabled'}>${t(notReadyTeams(r).length ? 'forceStart' : 'startComp')}</button>
        ${teamMode ? `<button data-menu="host-balance" ${unassigned ? '' : 'disabled'}>${t('autoBalance')} (${unassigned})</button>` : ''}`
-    : r.status === 'running' ? `<button data-menu="host-end" class="danger">${t('endComp')}</button>` : '';
+    : r.status === 'running' ? `<button data-menu="host-${r.pausedAt === undefined ? 'pause' : 'resume'}">${t(r.pausedAt === undefined ? 'pause' : 'resumeComp')}</button>
+       <button data-menu="host-end" class="danger">${t('endComp')}</button>` : '';
   const cancel = r?.status === 'lobby' || r?.status === 'running'
     ? `<button data-menu="host-cancel">${t('cancelComp')}</button>` : '';
   const replacement = r?.status === 'cancelled'
@@ -4344,10 +4735,12 @@ function renderHost() {
       <div class="host-status">
         <div class="muted">${status}</div>
         ${r ? `<p class="brief">${esc(competitionBrief(r))}</p>` : ''}
-        ${r?.mission ? `<p class="muted small">${t('deliveryCounting')} ${t('deliveryRanking')}</p>` : ''}
+        ${r?.mission ? `<p class="muted small">${t(r.mission.manufacturedOnly ? 'localCounting' : 'deliveryCounting')} ${t('deliveryRanking')}</p>` : ''}
+        ${r ? `<div class="muted">${t('assistance')} · ${t('assistance_' + (r.assistance ?? 'standard'))}</div>` : ''}
         <div class="host-timer" id="host-timer">${r ? clock(roomTimeLeft(r)) : '…'}</div>
         <div class="muted">${t('players')}: ${r?.playerCount ?? 0}${teamMode ? ` · ${t('teamsInfo').replace('{c}', String(r!.teamCount)).replace('{n}', String(r!.teamSize))} · ${t(r!.lobbyPick ? 'pickOn' : 'pickOff')}` : ''} · ${t(r?.expansion ? 'expansionOn' : 'expansionOff')}${r?.expansion && r.expansionLayout ? ` (${t('areasPerFloor').replace('{n}', String(r.expansionLayout.areas))})` : ''} · ${r?.defectRate ? t('defectRateIs').replace('{p}', pct(r.defectRate)) : t('defectsOff')} · ${r?.creditLimit ? t('creditLimitIs').replace('{c}', money(r.creditLimit)) : t('noCredit')}</div>
         <div class="actions">${buttons}${cancel}${csv}${replacement}</div>
+        ${missingSeats ? `<p class="warn" role="alert">${t('missingSeats').replace('{n}', String(missingSeats))}</p>` : ''}
         ${r?.status === 'cancelled' ? `<p class="muted">${t('compCancelledHost')}</p>` : ''}
         ${r?.status === 'lobby' ? `<p class="muted small">${t('checkBeforeStart')}</p>` : ''}
         ${hostView.note ? `<p class="warn">${esc(hostView.note)}</p>` : ''}
@@ -4421,7 +4814,7 @@ function frame(now: number) {
     const target = competeTargetTick();
     if (target - game.tick > 600) requestSync();
     for (let n = 0; game.tick < target && n < 300; n++) step(game, data);
-    const running = mode.room?.status === 'running';
+    const running = mode.room?.status === 'running' && mode.room.pausedAt === undefined;
     renderFrac = running && mode.room
       ? Math.max(0, Math.min(1, (Date.now() + serverOffset - mode.room.startedAt) / TICK_MS - game.tick)) : 0;
   } else if (!overlayOpen && mode.kind === 'free') {
@@ -4447,6 +4840,7 @@ function frame(now: number) {
     renderFrac = speed > 0 ? Math.min(1, acc) : 0;
   }
   advanceBeltAnimation(dt);
+  edgeScroll(dt);
   renderPanels();
   const paintInterval = overlayOpen ? 500 : 1000 / 30;
   const elapsed = now - lastPaint;

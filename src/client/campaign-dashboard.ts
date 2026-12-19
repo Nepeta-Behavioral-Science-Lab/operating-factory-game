@@ -126,7 +126,7 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
   function render() {
     if (!board) return;
     const r = board.room;
-    const state = r.status === 'lobby' ? t('statusLobby') : r.status === 'running' ? t('statusRunning')
+    const state = r.status === 'lobby' ? t('statusLobby') : r.status === 'running' ? t(r.pausedAt === undefined ? 'statusRunning' : 'statusPaused')
       : r.status === 'cancelled' ? t('compCancelled') : t('statusEnded');
     const invite = grid.querySelector('.join-box');
     if (r.status === 'cancelled') {
@@ -141,7 +141,7 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
     const attendance = renderAttendance(board);
     status.innerHTML = `<p>${state}${r.status === 'lobby' ? '' : ` · ${t('players')} ${r.playerCount}`}</p>${attendance}
       <div class="host-timer" data-clock>${display.timeLeft(r, clockOffset)}</div><p class="brief">${esc(display.competitionBrief(r))}</p>
-      ${r.mission ? `<p class="muted small">${t('deliveryCounting')} ${t('deliveryRanking')}</p>` : ''}
+      ${r.mission ? `<p class="muted small">${t(r.mission.manufacturedOnly ? 'localCounting' : 'deliveryCounting')} ${t('deliveryRanking')}</p>` : ''}
       ${r.teamSize > 1 ? `<p>${t('teamsInfo').replace('{c}', String(r.teamCount)).replace('{n}', String(r.teamSize))}</p>` : ''}
       ${r.capacity === undefined ? '' : `<p>${t('campaignPlayerLimit').replace('{n}', String(r.capacity))}</p>`}
       ${r.status === 'lobby' ? `<p class="muted small">${t('checkBeforeStart')}</p>` : ''}
@@ -150,13 +150,15 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
       ${r.teamSize > 1 && r.status === 'lobby' ? `<p class="muted small">${t('campaignTeams').replace('{n}', String(r.teamCount))}</p>` : ''}
       ${r.status === 'ended' && board.final === false ? `<p class="muted small">${t('finalisingBoard')}</p>` : ''}`;
     const command = r.status === 'lobby' ? 'start' : r.status === 'running' ? 'end' : '';
+    const playback = r.status === 'running' ? `<button data-command="${r.pausedAt === undefined ? 'pause' : 'resume'}"
+      ${busy ? 'disabled' : ''}>${t(r.pausedAt === undefined ? 'pause' : 'resumeComp')}</button>` : '';
     const buttons = command ? `<button data-command="${command}" class="${command === 'start' ? 'primary big' : 'danger'}"
       ${busy || (command === 'start' && !r.playerCount) ? 'disabled' : ''}>${t(command === 'start' ? 'startComp' : 'endComp')}</button>` : '';
     const cancel = command ? `<button data-command="cancel" ${busy ? 'disabled' : ''}>${t('cancelComp')}</button>` : '';
     const replacement = r.status === 'cancelled'
       ? `<button data-command="replace" class="primary" ${r.cancellationPending ? 'disabled' : ''}>${t('createReplacement')}</button>` : '';
     const links = r.status === 'lobby' || r.status === 'cancelled' || (r.status === 'ended' && board.final === false) ? '' : `<a class="button" href="${base}/results.csv?${auth}" download="results-${esc(seat.code)}.csv">${t('downloadCsv')}</a>`;
-    const markup = buttons + cancel + links + replacement;
+    const markup = playback + buttons + cancel + links + replacement;
     if (actionMarkup !== markup) {
       actionMarkup = markup;
       actions.innerHTML = markup;

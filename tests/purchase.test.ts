@@ -27,13 +27,13 @@ describe('purchasing dock', () => {
     for (const a of [
       { type: 'place', machine: 'purchasing_dock', x: 6, y, dir: 0 },
       { type: 'setPurchase', x: 6, y, item: 'steel_rod' },
-      { type: 'setRate', x: 6, y, perMin: 30 },
+      { type: 'setRate', x: 6, y, perMin: 36 },
       { type: 'place', machine: 'sales_dock', x: 8, y, dir: 0 },
     ] as const) expect(applyAction(s, data, a).ok).toBe(true);
     stepMany(s, data, 60 * 10);
     const bought = s.stats.purchaseCost / 9;
-    expect(bought).toBeGreaterThanOrEqual(29);
-    expect(bought).toBeLessThanOrEqual(31);
+    expect(bought).toBe(36);
+    expect(s.stats.runningCost).toBeCloseTo(data.machines.purchasing_dock.runCostPerMin * 36 / 60);
     // Reselling bought parts loses money: the operating profit counts the purchases.
     expect(kpis(s, data).operatingProfit).toBeLessThan(0);
   });
