@@ -2,6 +2,55 @@ import { expect, test } from '@playwright/test';
 import { DEFAULT_DATA, LEVELS, createLevelGame, serialize } from '../src/engine';
 import { deliveryItems } from '../src/shared/protocol';
 
+for (const [lang, size, api] of [['en', 'classroom', 'rooms'], ['zh', 'campaign', 'campaigns']] as const) {
+  test('new ' + size + ' starts with the editable ten-minute steel sheet challenge', async ({ page }) => {
+    await page.addInitScript(code => localStorage.setItem('factory-ops-lang', code), lang);
+    const path = '**/api/' + api;
+    await page.route(path, r => r.fulfill({ status: 400, json: { error: 'Testing setup' } }));
+    await page.goto('/');
+    await page.locator('[data-menu="host-game"]').click();
+    const form = page.locator('[data-form=host]');
+    const field = (name: string) => form.locator('[name=' + name + ']');
+    const submit = async () => {
+      const response = page.waitForResponse(path);
+      await form.locator('[type=submit]').click();
+      return (await response).request().postDataJSON();
+    };
+    if (size === 'campaign') await field('eventSize').selectOption(size);
+    await expect(field('challengeEnabled')).toBeChecked();
+    await expect(field('challengeQuantity')).toBeVisible();
+    await expect(field('capitalBudget')).toBeVisible();
+    const initial = await submit();
+    expect(initial).toMatchObject({
+      durationMin: 10, scoring: 'efficiency', assistance: 'standard',
+      challenge: { item: 'steel_sheet', quantity: 160, minQuality: 100 },
+      startTier: 1, maxTier: 1, expansion: false, creditLimit: 0, defectRate: 0,
+    });
+    expect(initial.scenario).toEqual({ capitalBudget: 400, seed: 7 });
+    expect(initial).not.toHaveProperty('mission');
+
+    await field('duration').fill('15');
+    await field('maxTier').selectOption('2');
+    await field('startTier').selectOption('2');
+    await field('challengeItem').selectOption('copper_wire');
+    await field('challengeQuantity').fill('90');
+    await field('challengeQuality').fill('95');
+    await field('expansion').check();
+    await field('defectRate').selectOption('0.02');
+    await field('creditLimit').selectOption('500');
+    await field('capitalBudget').fill('');
+    await field('seed').fill('');
+    const edited = await submit();
+    expect(edited).toMatchObject({
+      durationMin: 15, scoring: 'efficiency', challenge: { item: 'copper_wire', quantity: 90, minQuality: 95 },
+      startTier: 2, maxTier: 2, expansion: true, creditLimit: 500, defectRate: 0.02,
+    });
+    expect(edited).not.toHaveProperty('scenario');
+    await field('challengeEnabled').uncheck();
+    expect(await submit()).not.toHaveProperty('challenge');
+  });
+}
+
 test('host can set a common target, enforce ROI and tier limits, then switch scoring cleanly', async ({ page }) => {
   await page.route('**/api/campaigns', r => r.fulfill({ status: 400, json: { error: 'Testing setup' } }));
   await page.goto('/');
@@ -14,6 +63,8 @@ test('host can set a common target, enforce ROI and tier limits, then switch sco
     return (await response).request().postDataJSON();
   };
   await field('eventSize').selectOption('campaign');
+  await field('challengeEnabled').uncheck();
+  await field('scoring').selectOption('worth');
   await expect(field('challengeEnabled')).toBeHidden();
   for (const scoring of ['wip', 'lead', 'investment', 'balanced']) {
     await field('scoring').selectOption(scoring);
@@ -32,9 +83,9 @@ test('host can set a common target, enforce ROI and tier limits, then switch sco
   await field('challengeQuantity').fill('14');
   await field('challengeQuality').fill('0');
   await field('challengeItem').selectOption(enabled[0]);
-  await form.locator('.scenario-fields > summary').click();
+  await expect(field('capitalBudget')).toBeVisible();
   await field('capitalBudget').fill('2400');
-  expect(await submit()).toMatchObject({ scoring: 'roi', challenge: { item: enabled[0], quantity: 14, minQuality: 0 }, scenario: { capitalBudget: 2400 } });
+  expect(await submit()).toMatchObject({ scoring: 'roi', challenge: { item: enabled[0], quantity: 14, minQuality: 0 }, scenario: { capitalBudget: 2400, seed: 7 } });
   await field('scoring').selectOption('profit');
   await expect(field('challengeItem')).toBeDisabled();
   expect(await submit()).not.toHaveProperty('challenge');
@@ -59,6 +110,26 @@ test('replacement preserves a product target and capital budget in Traditional C
   await expect(page.locator('[name=challengeQuantity]')).toHaveValue('25');
   await expect(page.locator('[name=challengeQuality]')).toHaveValue('92');
   await expect(page.locator('[name=capitalBudget]')).toHaveValue('3100');
+  await expect(page.locator('[name=seed]')).toHaveValue('');
+});
+
+test('copying an unrestricted room keeps the product target and capital limit off', async ({ page }) => {
+  await page.route('**/api/rooms', r => r.fulfill({ json: { code: 'ABC234', hostKey: 'test' } }));
+  await page.routeWebSocket(/\/ws\?/, ws => {
+    const room = { code: 'ABC234', title: 'Custom', status: 'cancelled', teamSize: 1, durationSec: 1200, playerCount: 0,
+      scoring: 'efficiency', expansion: true, startTier: 1, maxTier: 3, creditLimit: 500, defectRate: 0.05 };
+    ws.send(JSON.stringify({ t: 'room', room, serverTime: Date.now() }));
+  });
+  await page.goto('/');
+  await page.locator('[data-menu="host-game"]').click();
+  await page.locator('[data-form=host] [type=submit]').click();
+  await page.locator('[data-menu=host-replace]').click();
+  await expect(page.locator('[name=challengeEnabled]')).not.toBeChecked();
+  await expect(page.locator('[name=duration]')).toHaveValue('20');
+  await expect(page.locator('[name=expansion]')).toBeChecked();
+  await expect(page.locator('[name=maxTier]')).toHaveValue('3');
+  await expect(page.locator('[name=capitalBudget]')).toHaveValue('');
+  await expect(page.locator('[name=seed]')).toHaveValue('');
 });
 
 test('a competitor sees their budget, progress and lead time units', async ({ page }) => {

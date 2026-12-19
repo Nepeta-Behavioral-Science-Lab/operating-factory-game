@@ -1,5 +1,11 @@
 # Factory Ops changelog
 
+## v0.1.8
+
+- Start new rooms and campaigns with an editable 10-minute inventory efficiency challenge for 160 good steel sheets. Replacement rooms retain the instructor’s settings.
+
+[Changes since v0.1.7](https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game/compare/v0.1.7...v0.1.8)
+
 ## v0.1.7
 
 - Use the server clock for standings, keep acknowledged moves after restart, preserve repairs after resale and reject actions on replaced machines. Export stable seats and full-round calculation inputs.

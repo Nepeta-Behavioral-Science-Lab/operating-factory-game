@@ -1,35 +1,50 @@
 import { expect, it, vi } from 'vitest';
 import { RoomCore, type RoomMeta } from '../server/room-core';
 import { DEFAULT_DATA, kpis, type Action } from '../src/engine';
+import { DEFAULT_COMPETITION } from '../src/client/scenario';
 import { finalComparison } from '../src/client/class-report';
 
 vi.mock('../src/client/i18n', () => ({ getLang: () => 'en', t: (s: string) => s }));
 
 const start = 1_000_000;
 const challenge = { item: 'steel_sheet', quantity: 40, minQuality: 100 };
-function classroom(setup: Partial<RoomMeta>) {
+function classroom(setup: Partial<RoomMeta>, setupMs = 0, names = ['A', 'B']) {
   const room = new RoomCore({
     code: 'ABC234', title: 'Sheet factory', hostKey: 'test', mapId: 'starter-workshop',
     durationSec: 300, status: 'lobby', createdAt: start, startedAt: 0, endedAt: 0, seed: 7,
     expansion: false, startTier: 1, maxTier: 1, defectRate: 0, creditLimit: 0, scenario: { capitalBudget: 400 }, ...setup,
   });
-  const ids = ['A', 'B'].map(name => {
+  const ids = names.map(name => {
     const joined = room.join(name, start);
     if (!joined.ok) throw new Error('Could not join');
     return joined.player.id;
   });
   expect(room.start(start)).toBeNull();
-  const act = (id: string, action: Action, elapsedMs = 0) =>
+  const act = (id: string, action: Action, elapsedMs = setupMs) =>
     expect(room.act(id, action, 0, start + elapsedMs).ok).toBe(true);
   for (const id of ids) {
     for (const [i, machine] of ['extractor','melter','roller','sales_dock'].entries()) {
       act(id, { type: 'place', machine, x: 1 + 2*i, y: 2, dir: 0 });
     }
-    expect(room.act(id, { type: 'place', machine: 'conveyor', x: 10, y: 2, dir: 0 }, 0, start))
+    expect(room.act(id, { type: 'place', machine: 'conveyor', x: 10, y: 2, dir: 0 }, 0, start + setupMs))
       .toMatchObject({ ok: false, error: 'Capital budget exceeded.' });
   }
   return { room, ids, act };
 }
+
+it('ranks three release rates under the default competition rules with one minute for setup', () => {
+  const { room, ids, act } = classroom(DEFAULT_COMPETITION, 60_000, ['Full', 'Paced', 'Slow']);
+  act(ids[1], { type: 'setRate', x: 1, y: 2, perMin: 40 });
+  act(ids[2], { type: 'setRate', x: 1, y: 2, perMin: 30 });
+  room.end(start + 600_000);
+  const rows = room.leaderboard();
+  expect(rows.map(r => [r.name, r.manufacturedSold, r.rank])).toEqual([
+    ['Paced', 178, 1], ['Full', 179, 2], ['Slow', 133, 0],
+  ]);
+  expect(rows[0].score).toBeCloseTo(9.042, 3);
+  expect(rows[1].score).toBeCloseTo(1.628, 3);
+  expect(rows[2].score).toBeNull();
+});
 
 it.each(['delivery', 'efficiency', 'balanced', 'wip', 'lead', 'operating', 'roi'] as const)(
   'matches a five-minute sheet exercise scored by %s', scoring => {

@@ -12,7 +12,7 @@ import { tr } from './ops-common';
 import { marketPolicyHtml } from './market-controls';
 import { powerHelp } from './staff-controls';
 import { drawHeat, heatControls, isStation, nextStation, type HeatMode } from './heatmap';
-import { advancedChoice, readScenario, scenarioBrief, scenarioFields } from './scenario';
+import { DEFAULT_COMPETITION, advancedChoice, readScenario, scenarioBrief, scenarioFields } from './scenario';
 import { lessonFeedback } from './lesson-feedback';
 import { winningPlan } from './winning-plan';
 import { controlsTitle, opsTitle, openOps } from './operations';
@@ -4395,6 +4395,7 @@ function showJoinGame() {
 
 function showHostSetup(previous?: RoomInfo) {
   closeHost();
+  const setup = previous ?? DEFAULT_COMPETITION;
   const sizeOpts = Array.from({ length: MAX_TEAM_SIZE }, (_, i) => i + 1)
     .map((n) => `<option value="${n}" ${n === 3 ? 'selected' : ''}>${n === 1 ? t('soloOption') : t('teamSizeOption').replace('{n}', String(n))}</option>`).join('');
   openOverlay(`<header class="modal-head"><h1>${t('hostComp')}</h1><button data-menu="menu">${t('backToMenu')}</button></header>
@@ -4405,7 +4406,7 @@ function showHostSetup(previous?: RoomInfo) {
         <label class="inline-label">${t('eventSize')} <select name="eventSize"><option value="classroom">${t('classroom')}</option><option value="campaign">${t('campaign')}</option></select></label>
         <label class="inline-label">${t('assistance')} <select name="assistance" aria-describedby="assistance-info">
           <option value="guided">${t('assistance_guided')}</option>
-          <option value="standard" selected>${t('assistance_standard')}</option>
+          <option value="standard">${t('assistance_standard')}</option>
           <option value="exam">${t('assistance_exam')}</option>
         </select></label>
         <p class="muted small" id="assistance-info"></p>
@@ -4424,9 +4425,9 @@ function showHostSetup(previous?: RoomInfo) {
           <label class="inline-label">${t('challengeQuality')} <input name="challengeQuality" type="number" min="0" max="100" step="1" value="90" required></label>
         </fieldset>
         <p class="muted small" data-scoring-rule>${t('openFactoryRule')}</p>
-        <label class="inline-label">${t('durationMin')} <input name="duration" type="number" min="${MIN_DURATION_MIN}" max="${MAX_DURATION_MIN}" value="20" required></label>
+        <label class="inline-label">${t('durationMin')} <input name="duration" type="number" min="${MIN_DURATION_MIN}" max="${MAX_DURATION_MIN}" required></label>
         <label class="inline-label">${t('format')} <select name="teamSize" data-team-size>${sizeOpts}</select></label>
-        <label class="check"><input name="expansion" type="checkbox" checked> ${t('expansionOption')}</label>
+        <label class="check"><input name="expansion" type="checkbox"> ${t('expansionOption')}</label>
         <div class="expansion-only">
           <label class="inline-label">${t('areaLayout')} <select name="layoutPreset">
             <option value="few">${t('layoutFew')}</option><option value="standard" selected>${t('layoutStandard')}</option>
@@ -4440,13 +4441,13 @@ function showHostSetup(previous?: RoomInfo) {
         </div>
         <label class="inline-label">${t('startTier')} <select name="startTier">${data.startTiers.map((x) => `<option value="${x.tier}">${esc(tierName(x.tier))}</option>`).join('')}</select></label>
         <p class="muted small">${t('startTierInfo')}</p>
-        <label class="inline-label">${t('maxTier')} <select name="maxTier">${data.startTiers.map(({ tier }) => `<option value="${tier}" ${tier === highestTier ? 'selected' : ''}>${esc(tierName(tier))}</option>`).join('')}</select></label>
+        <label class="inline-label">${t('maxTier')} <select name="maxTier">${data.startTiers.map(({ tier }) => `<option value="${tier}">${esc(tierName(tier))}</option>`).join('')}</select></label>
         <p class="muted small">${t('maxTierInfo')}</p>
-        <label class="inline-label">${t('defectRate')} <select name="defectRate">${DEFECT_RATE_CHOICES.map((r) => `<option value="${r}" ${r === DEFAULT_DEFECT_RATE ? 'selected' : ''}>${pct(r)}</option>`).join('')}</select></label>
+        <label class="inline-label">${t('defectRate')} <select name="defectRate">${DEFECT_RATE_CHOICES.map((r) => `<option value="${r}">${pct(r)}</option>`).join('')}</select></label>
         <p class="muted small">${t('defectRateHostInfo')}</p>
-        <label class="inline-label">${t('creditLimit')} <select name="creditLimit">${CREDIT_LIMIT_CHOICES.map((c) => `<option value="${c}" ${c === DEFAULT_CREDIT_LIMIT ? 'selected' : ''}>${c > 0 ? money(c) : t('creditOff')}</option>`).join('')}</select></label>
+        <label class="inline-label">${t('creditLimit')} <select name="creditLimit">${CREDIT_LIMIT_CHOICES.map((c) => `<option value="${c}">${c > 0 ? money(c) : t('creditOff')}</option>`).join('')}</select></label>
         <p class="muted small">${t('creditLimitInfo')}</p>
-        ${scenarioFields(previous?.scenario)}
+        ${scenarioFields(setup.scenario)}
         <label class="inline-label" hidden>${t('maxPlayers')} <input name="capacity" type="number" min="1" max="${MAX_CAMPAIGN_PLAYERS}" value="${MAX_CAMPAIGN_PLAYERS}" required disabled></label>
         <div class="team-only">
           <label class="inline-label">${t('teamCount')} <input name="teamCount" required type="number" min="2" max="${MAX_TEAMS}" value="10"></label>
@@ -4460,34 +4461,34 @@ function showHostSetup(previous?: RoomInfo) {
     </div>`);
   overlayKind = 'confirmNew';
   const form = overlayEl.querySelector<HTMLFormElement>('form[data-form="host"]')!;
+  const field = (name: string) => form.elements.namedItem(name) as HTMLInputElement;
+  field('assistance').value = setup.assistance ?? 'standard';
+  field('duration').value = String(setup.durationSec / 60);
+  field('expansion').checked = setup.expansion;
+  field('startTier').value = String(setup.startTier);
+  field('maxTier').value = String(setup.maxTier ?? highestTier);
+  field('defectRate').value = String(setup.defectRate);
+  field('creditLimit').value = String(setup.creditLimit ?? 0);
+  field('scoring').value = setup.scoring ?? 'worth';
+  if (setup.challenge) {
+    field('challengeEnabled').checked = true;
+    field('challengeItem').value = setup.challenge.item;
+    field('challengeQuantity').value = String(setup.challenge.quantity);
+    field('challengeQuality').value = String(setup.challenge.minQuality);
+  }
   if (previous) {
-    const field = (name: string) => form.elements.namedItem(name) as HTMLInputElement;
     field('title').value = previous.title;
-    field('assistance').value = previous.assistance ?? 'standard';
-    field('duration').value = String(previous.durationSec / 60);
     field('eventSize').value = isCampaignCode(previous.code) ? 'campaign' : 'classroom';
     field('teamSize').value = String(previous.teamSize);
     if (previous.teamCount > 0) field('teamCount').value = String(previous.teamCount);
     if (previous.capacity !== undefined) field('capacity').value = String(previous.capacity);
     field('lobbyPick').checked = previous.lobbyPick;
-    field('expansion').checked = previous.expansion;
     if (previous.expansionLayout) {
       const { areas, startShare, sizes } = previous.expansionLayout;
       field('layoutPreset').value = 'custom';
       field('areas').value = String(areas);
       field('startPct').value = String(Math.round(startShare * 100));
       field('sizes').value = sizes;
-    }
-    field('startTier').value = String(previous.startTier);
-    field('maxTier').value = String(previous.maxTier ?? highestTier);
-    field('defectRate').value = String(previous.defectRate);
-    field('creditLimit').value = String(previous.creditLimit ?? 0);
-    field('scoring').value = previous.scoring ?? 'worth';
-    if (previous.challenge) {
-      field('challengeEnabled').checked = true;
-      field('challengeItem').value = previous.challenge.item;
-      field('challengeQuantity').value = String(previous.challenge.quantity);
-      field('challengeQuality').value = String(previous.challenge.minQuality);
     }
     if (previous.mission) {
       field('manufacturedOnly').checked = !!previous.mission.manufacturedOnly;

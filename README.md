@@ -18,6 +18,10 @@ For lesson planning, the [production capacity table](docs/120226-v03-production-
 
 ## Classroom tools in this checkout
 
+New rooms and campaigns start with a **10-minute inventory efficiency challenge**. Teams must sell at least 160 good steel sheets made on site with 100% acceptance. Setup time counts. The exercise uses Standard assistance, Tier 1, a $400 capital limit and seed 7. Expansion, defects, credit and advanced operations start off.
+
+Before creating a competition, change the duration, scoring, target or factory settings as needed. Raise **Max tier** to choose higher-tier products. Clear **Set a common product target** for an open inventory efficiency contest. Clear the capital budget or seed under **Custom scenario** to remove the spending cap or use a random shared seed. Replacement rooms keep the previous settings.
+
 For a layout challenge, start with **Standard**. Students can inspect machine states, utilisation, queues and their own trends. They must decide what to change. **Examination** also removes historical charts and computed utilisation, leaving observed times. **Guided** adds station navigation, heatmaps, a Little’s Law check, capacity and unit-cost planning, upgrade previews and comparisons. The full analysis opens for debriefing after a competition. CSV retains the legacy `profit` column for cash change and reports `operating_profit` separately. Instructors can pause all factories, review the winning layout at the last qualifying shipment (at the finish for a delivery race), compare it with the closing layout and export results.
 
 In **Custom scenario**, set starting cash, a separate capital budget, demand, machine prices, reliability and a common seed. New equipment, upgrades, Six Sigma and land consume capital. Selling equipment refunds cash without restoring that budget. Undoing the sale restores equipment without charging capital twice.
@@ -40,10 +44,10 @@ Free play offers three local save slots. Existing saves open in slot 1. To reuse
 
 ## Run a release locally
 
-Install Git and Node.js 22.12 or later with npm. From a terminal, download the v0.1.7 preview and install its pinned dependencies.
+Install Git and Node.js 22.12 or later with npm. From a terminal, download the v0.1.8 preview and install its pinned dependencies.
 
 ```sh
-git clone --branch v0.1.7 https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game.git
+git clone --branch v0.1.8 https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game.git
 cd operating-factory-game
 npm ci
 ```

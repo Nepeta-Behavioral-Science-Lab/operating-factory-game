@@ -45,7 +45,7 @@ test('host can combine an exam, scoring, seeded conditions and a manufacturing t
   const form = page.locator('[data-form=host]');
   await form.locator('[name=assistance]').selectOption('exam');
   await form.locator('[name=scoring]').selectOption('efficiency');
-  await form.locator('.scenario-fields > summary').click();
+  await form.locator('[name=challengeEnabled]').uncheck();
   await form.locator('[name=advanced]').check();
   await form.locator('[name=startCash]').fill('15000');
   await form.locator('[name=seed]').fill('0');
