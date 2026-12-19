@@ -6,7 +6,7 @@ import {
 import { breakdownFor } from '../src/engine/service';
 import { serviceAction, serviceHtml } from '../src/client/service-controls';
 
-const service: Action = { type: 'service', x: 3, y: 2 };
+const service: Action = { type: 'service', id: 1, x: 3, y: 2 };
 function machine(type = 'melter', advanced = true) {
   // Seed 1216 makes the first draw fall between the serviced and standard breakdown risks.
   const s = createGame(STARTER_MAP, 1216, { advanced, openMap: true, openFloors: true, allowed: [type] });
@@ -84,10 +84,13 @@ describe('advanced preventive maintenance', () => {
     const { s } = machine();
     const form = new FormData();
     expect(serviceAction(form)).toBeUndefined();
-    form.set('serviceX', '3');
-    form.set('serviceY', '-1');
+    form.set('x', '3');
+    form.set('y', '2');
     expect(serviceAction(form)).toBeUndefined();
-    form.set('serviceY', '2');
+    form.set('id', '1');
+    form.set('y', '-1');
+    expect(serviceAction(form)).toBeUndefined();
+    form.set('y', '2');
     expect(serviceAction(form)).toEqual(service);
     s.cash = 1;
     expect(applyAction(s, data, service).ok).toBe(false);

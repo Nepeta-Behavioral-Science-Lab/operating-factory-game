@@ -1,5 +1,13 @@
 # Factory Ops changelog
 
+## v0.1.7
+
+- Use the server clock for standings, keep acknowledged moves after restart, preserve repairs after resale and reject actions on replaced machines. Export stable seats and full-round calculation inputs.
+- Match batch processing to rated capacity, restrict elevator loading to the origin floor and track CONWIP cards through splits and assembly. Select a flow for Little’s Law. Check utilisation, sales policies and power costs in English or Traditional Chinese.
+- Set a shared product, delivery and quality minimums, and a separate capital limit. Compare operating profit, round ROI, mean inventory, lead time, investment or inventory efficiency per $100. Review the productive layout when it differs from the closing layout.
+
+[Changes since v0.1.6](https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game/compare/v0.1.6...v0.1.7)
+
 ## v0.1.6
 
 ### Classroom competitions

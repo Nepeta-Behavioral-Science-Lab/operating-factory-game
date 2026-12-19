@@ -1,4 +1,4 @@
-import { countWip, sampleFlow, type Entity, type GameState, type MachineStatus } from './engine';
+import { flowSource, visitHeld, sampleFlow, type Entity, type GameState, type MachineStatus } from './engine';
 import type { GameData } from './data';
 
 export const states: MachineStatus[] = ['working', 'starved', 'blocked', 'broken', 'noCash', 'idle', 'off'];
@@ -9,27 +9,59 @@ export function observed(e: Entity) {
   return { ticks, total, busy: total ? ticks[0] / total : null };
 }
 
-/** A consistency check, restricted to a single conserved unit of flow. */
-export function littleCheck(s: GameState, d: GameData) {
+/** Compare only a conserved one-to-one stream over a full minute. Each selected
+ * unit occupies the factory from release or receipt (inclusive) to sale (exclusive).
+ * Reconstruct its exact time in the window on demand, without a per-source tick log. */
+export function littleCheck(s: GameState, d: GameData, source?: number) {
   const p = sampleFlow(s,d);
-  const predicted = p.lead === null ? null : p.rate * p.lead / 60;
-  const error = predicted === null ? null : Math.abs(predicted - p.wip);
-  const mixed = new Set(s.stats.recentSales.map(r => r.item)).size > 1;
-  const changingUnits = Object.values(s.entities).some(e => {
-    const kind = d.machines[e.type].kind;
-    if (kind === 'lab') return true;
-    if (kind !== 'converter' || !e.recipe) return false;
-    const r = d.recipes[e.recipe];
-    return [r.inputs, r.outputs].some(parts => Object.values(parts).reduce((x,y) => x+y, 0) !== 1);
-  });
-  const history = s.stats.history ?? [];
-  const recent = history.filter(h => s.tick - h.tick <= 30 * d.tickRate);
-  const unstable = recent.some(h => Math.abs(h.rate - p.rate) > Math.max(1, p.rate * 0.1)
-    || Math.abs(h.wip - p.wip) > Math.max(0.25, p.wip * 0.1));
-  const reason = mixed || changingUnits || s.stats.scrapped || s.stats.defectsShipped ? 'mixed'
-    : p.lead === null || (s.stats.wipWindow?.values.length ?? 0) < 60*d.tickRate ? 'startup'
-    : unstable || !recent.length || Math.abs(countWip(s) - p.wip) > Math.max(1, p.wip * 0.2) ? 'unstable' : null;
-  return { p, predicted, error, reason };
+  const minute = 60 * d.tickRate, start = s.tick - minute, middle = s.tick - minute / 2;
+  const sales = s.stats.recentSales.filter(r => source === undefined || r.flowSource === source);
+  const sources = new Set(sales.map(r => r.flowSource));
+  const mixed = new Set(sales.map(r => r.item)).size > 1;
+  const losses = Object.entries(s.stats.flowBreaks ?? {}).some(([id, tick]) =>
+    tick >= start && (source === undefined || source === Number(id)));
+  let current = 0, lead = 0, earlierSales = 0, first = 0, second = 0;
+  let stranded = false, changingUnits = false, newSource = source !== undefined;
+  function interval(birth: number, end: number) {
+    first += Math.max(0, Math.min(end, middle) - Math.max(birth, start));
+    second += Math.max(0, end - Math.max(birth, middle));
+  }
+  for (const sale of sales) {
+    const ticks = sale.leadTicks ?? 0;
+    if (sale.tick < middle) earlierSales++;
+    lead += ticks;
+    interval(sale.tick - ticks, sale.tick);
+  }
+  function held(id: number | undefined, birth: number) {
+    if (source !== undefined && id !== source) return;
+    // Batch conversions are logged when inputs are consumed. A machine merely
+    // capable of splitting or merging units does not invalidate another line.
+    if (id === undefined) changingUnits = true;
+    if (birth < start || (sales.length && !sources.has(id))) stranded = true;
+    current++;
+    interval(birth, s.tick);
+  }
+  for (const e of Object.values(s.entities)) {
+    visitHeld(e, held);
+    if (e.id === source) newSource = e.flowSince === undefined || e.flowSince > start;
+  }
+  for (const u of s.market?.stock ?? []) held(flowSource(u), u.birth);
+  if (source !== undefined) {
+    p.rate = sales.length * minute / Math.max(1, Math.min(s.tick, minute));
+    p.lead = sales.length ? lead / sales.length / d.tickRate : null;
+    p.wip = (first + second) / Math.max(1, Math.min(s.tick, minute));
+  }
+  const estimate = p.lead === null ? null : p.rate * p.lead / 60;
+  const delta = estimate === null ? null : Math.abs(estimate - p.wip);
+  const unstable = Math.abs(sales.length - 2 * earlierSales) > Math.max(1, sales.length * 0.1)
+    || Math.abs(first - second) * 2 / minute > Math.max(0.25, p.wip * 0.2)
+    || Math.abs(current - p.wip) > Math.max(1, p.wip * 0.2)
+    || (delta !== null && delta > Math.max(0.1, p.wip * 0.1));
+  const reason = mixed || changingUnits || losses || sources.has(undefined) || sales.some(r => r.leadTicks == null) ? 'mixed'
+    : stranded ? 'stranded'
+    : newSource || p.lead === null || (s.stats.wipWindow?.values.length ?? 0) < minute ? 'startup'
+    : unstable ? 'unstable' : null;
+  return { p, predicted: reason ? null : estimate, error: reason ? null : delta, reason };
 }
 
 /** Compare complete, non-overlapping one-minute windows ending at sampled ticks. */

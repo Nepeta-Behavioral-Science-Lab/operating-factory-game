@@ -33,6 +33,20 @@ describe('custom competition scenarios', () => {
     expect(scenarioError(settings)).toBeNull();
   });
 
+  it('keeps a capital budget distinct from cash and rejects fractional or out-of-range budgets', () => {
+    const form = new FormData();
+    form.set('capitalBudget', '1000');
+    const settings = readScenario(form);
+    expect(settings).toEqual({ capitalBudget: 1000 });
+    expect(scenarioFields(settings)).toContain('name="capitalBudget"');
+    expect(scenarioBrief(settings)).toContain('Capital budget $1000');
+    expect(scenarioBrief(settings)).toContain('Resale');
+    for (const bad of ['0', '-1', '1.2', '1000000001']) {
+      form.set('capitalBudget', bad);
+      expect(() => readScenario(form)).toThrow();
+    }
+  });
+
   it('overrides tier cash and only processor breakdowns for each factory, even after late admission', () => {
     const room = newRoom(scenario);
     room.join('First', 10);

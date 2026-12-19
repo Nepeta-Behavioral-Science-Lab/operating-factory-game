@@ -1,6 +1,6 @@
 // One campaign owns enrollment, the official clock and standings. Each room owns its factories.
 import { DurableObject } from 'cloudflare:workers';
-import { CODE_ALPHABET, CODE_LENGTH, cancellationError, validName, type BoardRow, type JoinResponse, type RoomInfo } from '../src/shared/protocol';
+import { CODE_ALPHABET, CODE_LENGTH, TICK_MS, cancellationError, validName, type BoardRow, type JoinResponse, type RoomInfo } from '../src/shared/protocol';
 import { MAPS, boardCsv, randomId, rankBoardRows, studentRows, setClockPaused } from './room-core';
 import type { Env, RoomSettings } from './worker';
 
@@ -41,7 +41,7 @@ function activeHeats(meta: CampaignMeta) {
 function info(m: CampaignMeta): RoomInfo {
   const s = m.settings;
   return {
-    code: m.code, title: m.title, durationSec: m.durationSec, mission: s.mission, scoring: s.scoring,
+    code: m.code, title: m.title, durationSec: m.durationSec, mission: s.mission, scoring: s.scoring, challenge: s.challenge,
     mapId: Object.keys(MAPS)[0], status: m.cancelledAt ? 'cancelled' : m.published ? 'ended' : m.startedAt ? 'running' : 'lobby',
     pausedAt: m.cancelledAt || m.published ? undefined : m.pausedAt,
     startedAt: m.startedAt, endedAt: m.cancelledAt ?? m.endedAt, playerCount: m.admitted, capacity: m.capacity,
@@ -226,7 +226,8 @@ export class Campaign extends DurableObject<Env> {
       return this.room(code).campaignFreeze(closing.code, closing.closingAt);
     }));
     const current = this.meta();
-    current.endedAt = Math.min(deadline, Math.max(current.closingAt, ...ends));
+    // A pause and resume can move the deadline while a previous clock update is in flight.
+    current.endedAt = Math.min(current.startedAt + current.durationSec * 1000, Math.max(current.closingAt, ...ends));
     this.kv.put('meta', current);
     await Promise.all(activeHeats(current).map(async i => this.syncClock(i, await this.ensureHeat(i), current)));
   }
@@ -262,9 +263,9 @@ export class Campaign extends DurableObject<Env> {
     if (this.meta().closingAt && !this.meta().endedAt) await this.advance();
     const m = this.meta();
     if (m.cancelledAt) return { rows: [], byHeat: new Map(), asOf: m.cancelledAt, final: true };
-    const asOf = m.endedAt || Date.now();
+    let asOf = m.endedAt || Date.now();
     const active = activeHeats(m);
-    const chunks = await Promise.all(active.map(async i => {
+    const collect = async (i: number) => {
       if (m.published) {
         const archived = this.kv.get<BoardRow[]>(`final:${i}`);
         if (!archived) throw new Error('Missing final room standings.');
@@ -272,18 +273,47 @@ export class Campaign extends DurableObject<Env> {
       }
       const code = await this.ensureHeat(i);
       await this.syncClock(i, code, m);
-      const rows = await this.room(code).campaignBoard(m.code);
+      const rows = await this.room(code).campaignBoard(m.code, asOf);
       return rows.map(row => {
-        // A heat can reach its deadline before all other heats report a final result.
-        if (!m.endedAt) delete row.winnerLayout;
+        // Publish layouts only once every room has received its official cutoff.
+        if (!m.endedAt) {
+          delete row.winnerLayout;
+          delete row.productiveLayout;
+        }
         if (row.teamNo === undefined) return { ...row, id: `${code}:${row.id}` };
         const teamNo = i * FACTORIES_PER_ROOM + row.teamNo;
         return { ...row, teamNo, name: `Team ${teamNo}`, id: `T${teamNo}` };
       });
-    }));
-    // A host can end the contest while a live score RPC is outstanding.
-    const latest = this.meta();
-    if ((!m.closingAt && latest.closingAt) || m.clockRevision !== latest.clockRevision) return this.readBoard();
+    };
+    const chunks = await Promise.all(active.map(collect));
+    // A heat may have already processed an action just beyond the requested sample.
+    // Catch up only the lagging heats. Under sustained contention skip a sample
+    // rather than publish a ranking based on different amounts of production time.
+    for (let retry = 0; ; retry++) {
+      const latest = this.meta();
+      if ((!m.closingAt && latest.closingAt) || m.clockRevision !== latest.clockRevision || latest.cancelledAt) return this.readBoard();
+      if (!m.startedAt || m.endedAt) break;
+      const ticks = chunks.flatMap(rows => rows.map(row => row.costs?.elapsedTicks ?? 0));
+      const newest = Math.max(0, ...ticks);
+      const sample = m.startedAt + newest * TICK_MS;
+      if (sample > Date.now() || sample > m.startedAt + m.durationSec * 1000) {
+        throw new ApiError('Standings are still synchronizing.', 503);
+      }
+      // A late pause can arrive after a heat acknowledged a newer tick. All
+      // heats have stopped now. Bring the common freeze point forward once.
+      if (latest.pausedAt !== undefined && sample > latest.pausedAt) {
+        latest.pausedAt = sample;
+        latest.clockRevision = (latest.clockRevision ?? 0) + 1;
+        this.kv.put('meta', latest);
+        return this.readBoard();
+      }
+      asOf = Math.max(asOf, sample);
+      const lagging = active.map((_, j) => j).filter(j => chunks[j].some(row =>
+        row.costs?.elapsedTicks != null && row.costs.elapsedTicks < newest));
+      if (!lagging.length) break;
+      if (retry === 2) throw new ApiError('Standings are still synchronizing.', 503);
+      await Promise.all(lagging.map(async j => { chunks[j] = await collect(active[j]); }));
+    }
     if (m.endedAt && !m.published) {
       this.ctx.storage.transactionSync(() => {
         const current = this.meta();
@@ -295,6 +325,12 @@ export class Campaign extends DurableObject<Env> {
       });
     }
     const rows = rankBoardRows(chunks.flat(), m.settings.mission, m.settings.scoring);
+    // Only the overall winner's plan belongs in the class debrief.
+    if (m.endedAt) for (const row of rows) {
+      if (row.rank === 1) continue;
+      delete row.winnerLayout;
+      delete row.productiveLayout;
+    }
     return { rows, byHeat: new Map(active.map((heat, j) => [heat, chunks[j]])), asOf, final: Boolean(m.endedAt) };
   }
 
@@ -424,7 +460,14 @@ export class Campaign extends DurableObject<Env> {
       if (path === 'results.csv' && req.method === 'GET') {
         const { rows } = await this.board();
         if (this.meta().cancelledAt) throw new ApiError('This competition was cancelled.', 409);
-        const csv = boardCsv({ ...m.settings, code: m.code, title: m.title, durationSec: m.durationSec }, rows);
+        // Solo factory reservations are unique across rooms, even when two students share a name.
+        const seats = new Map<string, number>();
+        if (m.settings.teamSize === 1) {
+          for (const [, { factory, ticket }] of this.kv.list<Reservation>({ prefix: 'join:' })) {
+            if (ticket) seats.set(`${ticket.roomCode}:${ticket.playerId}`, factory + 1);
+          }
+        }
+        const csv = boardCsv({ ...m.settings, code: m.code, title: m.title, durationSec: m.durationSec }, rows, seats);
         return new Response(csv, { headers: { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename="campaign-${m.code}.csv"`, 'cache-control': 'no-store' } });
       }
       throw new ApiError('Not found.', 404);

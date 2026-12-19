@@ -20,6 +20,8 @@ export function scenarioFields(s?: Scenario): string {
     ${advancedChoice(s?.advanced)}
     <p class="muted small">${tr('Blank fields use the tier budget, catalog and a shared random seed. Failures are off unless advanced operations or explicit failure times are selected.', '欄位留白時，沿用層級預算與預設值，並為所有工廠隨機產生同一個種子。進階模式或設定故障時間才會啟用故障。')}</p>
     ${field(t('startCash') + ' ($)', 'startCash', s?.startCash, limits.startCash)}
+    ${field(t('capitalBudget') + ' ($)', 'capitalBudget', s?.capitalBudget, limits.capitalBudget)}
+    <p class="muted small">${t('capitalRule')}</p>
     ${field(tr('Shared random seed', '共用亂數種子'), 'seed', s?.seed, limits.seed, 0)}
     <p class="muted small">${tr('For random failures on all processing machines, enter both times. MTBF measures working time only.', '要讓所有加工機台隨機故障，請填寫兩個時間。平均故障間隔只計入加工時間。')}</p>
     ${field(tr('Mean time between failures (s)', '平均故障間隔（秒）'), 'mtbfSec', s?.mtbfSec, limits.seconds)}
@@ -37,7 +39,7 @@ export function scenarioFields(s?: Scenario): string {
 export function readScenario(fd: FormData): Scenario | undefined {
   const scenario: Scenario = {};
   if (fd.get('advanced') === 'on') scenario.advanced = true;
-  for (const key of ['seed', 'startCash', 'mtbfSec', 'repairSec'] as const) {
+  for (const key of ['seed', 'startCash', 'capitalBudget', 'mtbfSec', 'repairSec'] as const) {
     const value = fd.get(key);
     if (value) scenario[key] = Number(value);
   }
@@ -59,6 +61,7 @@ export function scenarioBrief(s?: Scenario): string {
   const parts = [];
   if (s.advanced) parts.push(advancedTitle());
   if (s.startCash !== undefined) parts.push(t('startCash') + ' $' + s.startCash);
+  if (s.capitalBudget !== undefined) parts.push(t('capitalBudget') + ' $' + s.capitalBudget + '. ' + t('capitalRule'));
   if (s.seed !== undefined) parts.push(tr('Seed ', '種子 ') + s.seed);
   if (s.mtbfSec) parts.push(tr('Processor MTBF ', '加工機台平均故障間隔 ') + s.mtbfSec + tr(' s, repair ', ' 秒，修復 ') + s.repairSec + tr(' s', ' 秒'));
   for (const [id, n] of Object.entries(s.demand ?? {})) parts.push(itemName(id) + tr(' demand ', ' 需求量 ') + n + t('perMin'));

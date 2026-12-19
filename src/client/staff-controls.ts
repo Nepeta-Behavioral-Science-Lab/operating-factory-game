@@ -3,16 +3,24 @@ import {
   ELECTRICITY_PER_KWH, EMISSIONS_PER_KWH, OPERATOR_LIMIT, POWER_KW, STANDBY_SHARE,
   WAGE_PER_MIN, operatorCount, powerKW,
 } from '../engine/staff';
-import { machineName, statusName } from './i18n';
-import { tr, safe } from './ops-common';
+import { machineName, statusName, t } from './i18n';
+import { safe, stationInputs, stationTarget, tr } from './ops-common';
+
+export function powerHelp(s: GameState, kind: string): string {
+  if (!s.rules.advanced || !(kind in POWER_KW)) return t('powerInfo');
+  const standby = STANDBY_SHARE * 100;
+  const power = tr(`Power off stops electricity use. Idle stations draw ${standby}% of working power.`,
+    `關機後停止耗電。待機用電量為運轉時的 ${standby}%。`);
+  return kind !== 'converter' ? power : power + tr(
+    ` Assigned operators still earn $${WAGE_PER_MIN}/min, even with power off. Release the operator to stop wages.`,
+    ` 操作員在待機及關機時仍支領每分鐘 $${WAGE_PER_MIN} 的工資。解除指派後才停止計薪。`);
+}
 
 export function staffAction(form: FormData): Action | undefined {
-  const fields = ['id', 'x', 'y'].map(k => form.get(k));
+  const target = stationTarget(form);
   const staffed = form.get('staffed');
-  if (!fields.every(v => typeof v === 'string' && /^\d+$/.test(v) && Number.isSafeInteger(Number(v)))
-      || (staffed !== '0' && staffed !== '1')) return;
-  const [id, x, y] = fields.map(Number);
-  return { type: 'setStaff', id, x, y, staffed: staffed === '1' };
+  if (!target || (staffed !== '0' && staffed !== '1')) return;
+  return { type: 'setStaff', ...target, staffed: staffed === '1' };
 }
 
 export function staffHtml(s: GameState): string {
@@ -28,9 +36,7 @@ export function staffHtml(s: GameState): string {
     const button = e.staffed ? tr('Release', '解除指派') : tr('Assign', '指派');
     const operator = !processor ? tr('Automatic', '自動') : e.staffed ? tr('Assigned', '已指派') : tr('Unstaffed', '無人操作');
     const form = processor ? `<form data-staff>
-      <input type="hidden" name="id" value="${e.id}">
-      <input type="hidden" name="x" value="${e.x}">
-      <input type="hidden" name="y" value="${e.y}">
+      ${stationInputs(e)}
       <input type="hidden" name="staffed" value="${e.staffed ? 0 : 1}">
       <button type="submit" aria-label="${button} · ${name}" ${!e.staffed && assigned >= OPERATOR_LIMIT ? 'disabled' : ''}>${button}</button>
     </form>` : '';

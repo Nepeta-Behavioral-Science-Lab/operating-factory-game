@@ -8,6 +8,34 @@ export function marketAction(form: FormData): Action | undefined {
   return validPolicy(policy) ? { type: 'setFulfillment', policy } : undefined;
 }
 
+/** Separate the active shipping rule from the spot quote. Warehouse queues may delay a shipment. */
+export function marketPolicyHtml(s: GameState, item: string): string {
+  if (!s.rules.advanced) return '';
+  const m = s.market ?? newMarket();
+  const order = marketPeriod(s.tick, data);
+  const raw = data.items[item].kind === 'raw';
+  let label = tr('Sell on spot market', '現貨銷售');
+  if (raw) label = tr('Raw materials sell immediately at spot prices.', '原料一律立即以現貨價售出。');
+  else if (m.policy === 'stock') {
+    label = tr('Hold in warehouse · no sale', '存入倉庫，暫不出售') + ' · ' + m.stock.length + '/' + STOCK_LIMIT;
+    if (m.stock.length >= STOCK_LIMIT) label += tr(' · Full, deliveries blocked', ' · 已滿，暫停入庫');
+  } else if (m.policy === 'orders') {
+    const left = order.quantity - m.delivered;
+    label = tr('Orders first', '優先完成訂單') + ' · ';
+    if (item === order.item && left > 0) {
+      const price = '$' + (data.items[item].price * ORDER_FACTOR).toFixed(2);
+      const seconds = Math.ceil((order.dueTick - s.tick) / data.tickRate);
+      label += tr(`${left} left at ${price} for ${seconds} s, then spot`, `剩餘 ${left} 件，每件 ${price}，期限 ${seconds} 秒。其餘以現貨價售出。`);
+    } else {
+      label += tr('Spot price for this item now', '此品項目前適用現貨價');
+    }
+  }
+  if (!raw && m.policy !== 'stock' && m.stock.length) {
+    label += tr(' · Oldest stock ships first. Price applies at shipment.', ' · 庫存先進先出，依出貨時價格結算。');
+  }
+  return `<div class="small"><strong>${safe(label)}</strong></div>`;
+}
+
 export function marketHtml(s: GameState): string {
   if (s.rules.advanced !== true) return '';
   const m = s.market ?? newMarket();

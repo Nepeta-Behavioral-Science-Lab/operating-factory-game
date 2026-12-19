@@ -317,7 +317,7 @@ export const LEVELS: LevelDef[] = [
 
 /** Create a game for a level with its pre-built factory placed free of charge. */
 export function createLevelGame(level: LevelDef, data: GameData, seed = level.number * 1000 + 7): GameState {
-  const state = createGame(level.map, seed, { ...level.rules, allowed: undefined });
+  const state = createGame(level.map, seed, { ...level.rules, allowed: undefined, capitalBudget: undefined });
   state.cash = 1e9;
   for (const a of level.setup) {
     const r = applyAction(state, data, a);
@@ -327,6 +327,7 @@ export function createLevelGame(level: LevelDef, data: GameData, seed = level.nu
   state.rules = structuredClone(level.rules);
   state.cash = level.map.startCash;
   state.stats.buildCost = 0;
+  state.stats.capitalSpent = 0;
   if (level.goal.type === 'leanFlow') state.stats.goalLead = { item: level.goal.item, ticks: [] };
   for (const k in state.entities) state.entities[k].spent = Math.min(state.entities[k].spent, data.machines[state.entities[k].type].cost);
   return state;

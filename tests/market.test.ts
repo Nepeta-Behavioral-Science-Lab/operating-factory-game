@@ -4,7 +4,7 @@ import {
   marketQuote, serialize, STARTER_MAP, step, stepMany, type GameState, type Unit,
 } from '../src/engine';
 import { marketPeriod, STOCK_LIMIT, type Fulfillment } from '../src/engine/market';
-import { marketAction, marketHtml } from '../src/client/market-controls';
+import { marketAction, marketHtml, marketPolicyHtml } from '../src/client/market-controls';
 
 const locale = vi.hoisted(() => ({ current: 'en' }));
 vi.mock('../src/client/i18n', () => ({ getLang: () => locale.current, itemName: (s: string) => s }));
@@ -117,4 +117,31 @@ it('renders bilingual forecasts and only parses supported policies', () => {
   expect(marketAction(form)).toBeUndefined();
   form.set('fulfillment', 'stock');
   expect(marketAction(form)).toEqual({ type: 'setFulfillment', policy: 'stock' });
+});
+
+it.each(['en','zh'])('distinguishes spot sales, premium quantity and held stock in the inspector (%s)', lang => {
+  locale.current = lang;
+  expect(marketPolicyHtml(factory(false), 'steel_sheet')).toBe('');
+  const s = factory();
+  const quote = (item = 'steel_sheet') => marketPolicyHtml(s, item);
+  const spot = lang === 'en' ? 'spot' : '現貨';
+  expect(quote()).toContain(spot);
+  policy(s, 'orders');
+  expect(quote()).toContain('$8.75');
+  expect(quote('steel_billet')).not.toContain('$8.75');
+  dock(s);
+  expect(s.stats.revenue).toBe(8.75);
+  expect(quote()).toContain(lang === 'en' ? '3 left' : '剩餘 3 件');
+  for (let i = 0; i < 3; i++) dock(s);
+  expect(quote()).not.toContain('$8.75');
+  expect(quote().toLowerCase()).toContain(spot);
+  stepMany(s, data, 600 - s.tick);
+  expect(quote('steel_billet')).toContain('$5.00');
+  policy(s, 'stock');
+  dock(s);
+  expect(quote()).toContain(lang === 'en' ? 'no sale' : '暫不出售');
+  expect(quote()).toContain('1/24');
+  expect(quote('steel_scrap')).toContain(spot);
+  policy(s, 'orders');
+  expect(quote()).toContain(lang === 'en' ? 'Oldest stock' : '庫存先進先出');
 });

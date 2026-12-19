@@ -189,6 +189,36 @@ describe('campaign enrollment and standings', () => {
     expect((await (await c.call('info')).json()).playerCount).toBe(500);
   });
 
+  it('keeps duplicate solo names distinguishable across rooms, ranks and reloads in the instructor CSV', async () => {
+    const c = await fixture(1, 0, 26, { mission: undefined, scoring: 'quality' });
+    const students = [];
+    for (let i = 1; i <= 26; i++) students.push(await (await c.join(i === 1 || i === 26 ? 'Alex' : 'Other ' + i)).json());
+    const alex = students.filter((_, i) => i === 0 || i === 25);
+    expect(alex[0].roomCode).not.toEqual(alex[1].roomCode);
+    for (const [i, ticket] of alex.entries()) {
+      const good = i === 0 ? 358 : 337;
+      const returned = i === 0 ? 17 : 16;
+      c.rooms.get(ticket.roomCode).rows = [{
+        id: ticket.playerId, name: 'Alex', rank: 1, netWorth: 800, revenue: 0, profit: 0,
+        throughputPerMin: 0, wip: 0, leadSec: 0, machines: 0, defectsReturned: returned, defectsCaught: 0,
+        score: 100 * good / (good + returned), manufacturedSold: good, costs: { manufacturedReturns: returned },
+      }];
+    }
+    await c.host('start', {});
+    await c.host('end', {});
+    const result = await (await c.host('results.csv')).text();
+    const [, headers, first, second] = result.trimEnd().split('\n');
+    const seat = headers.split(',').indexOf('seat');
+    expect(first.split(',')[seat]).toBe('S26');
+    expect(second.split(',')[seat]).toBe('S1');
+    for (const ticket of alex) {
+      expect(result).not.toContain(ticket.token);
+      expect(result).not.toContain(ticket.roomCode);
+    }
+    c.reload();
+    expect(await (await c.host('results.csv')).text()).toBe(result);
+  });
+
   it('uses the selected score across heats and leaves ineligible factories unranked', async () => {
     const c = await fixture(2, 26, 52, { mission: undefined, scoring: 'quality' });
     expect((await (await c.call('info')).json()).scoring).toBe('quality');
@@ -249,6 +279,31 @@ describe('campaign enrollment and standings', () => {
     expect(await (await c.host('results.csv')).text()).toContain('Team 26');
   });
 
+  it('withholds both heat layouts until the global final and only publishes the winner', async () => {
+    const c = await fixture();
+    const first = await (await c.join('A', 'T1')).json();
+    const second = await (await c.join('B', 'T26')).json();
+    const closing = { floors: [], stations: [] };
+    const productive = { floors: [], stations: [{ type: 'extractor' }] };
+    for (const [ticket, finish] of [[first, 30], [second, 40]]) {
+      c.rooms.get(ticket.roomCode).rows = [{ ...row(1, finish), winnerLayout: closing, productiveLayout: productive }];
+    }
+    await c.host('start', {});
+    await c.alarm();
+    const live = await (await c.host('board')).json();
+    const pushed = c.rooms.get(first.roomCode).campaignStandings.mock.lastCall[0];
+    for (const r of [...live.rows, ...pushed.top, ...pushed.own]) {
+      expect(r).not.toHaveProperty('winnerLayout');
+      expect(r).not.toHaveProperty('productiveLayout');
+    }
+    await c.host('end', {});
+    c.reload();
+    const final = await (await c.host('board')).json();
+    expect(final.rows[0]).toMatchObject({ id: 'T1', winnerLayout: closing, productiveLayout: productive });
+    expect(final.rows[1]).not.toHaveProperty('productiveLayout');
+    expect(final.rows[1]).not.toHaveProperty('winnerLayout');
+  });
+
   it('keeps live machine counts and costs on the instructor board, including both student delivery paths', async () => {
     const c = await fixture();
     const ticket = await (await c.join('A', 'T1')).json();
@@ -269,6 +324,70 @@ describe('campaign enrollment and standings', () => {
     }
   });
 
+  it('aligns a delayed pause with a tick already acknowledged in another heat', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const start = 1_000_000;
+      vi.setSystemTime(start);
+      const c = await fixture();
+      const a = c.rooms.get((await (await c.join('A', 'T1')).json()).roomCode);
+      const b = c.rooms.get((await (await c.join('B', 'T26')).json()).roomCode);
+      await c.host('start', {});
+      const sample = tick => [{ ...row(1, null, tick >= 90 ? 2 : 1), costs: { elapsedTicks: tick } }];
+      a.campaignBoard.mockImplementation(async () => sample(Math.floor((a.pausedAt - start) / 100)));
+      b.campaignBoard.mockImplementation(async () => {
+        vi.setSystemTime(start + 9001);
+        return sample(90);
+      });
+      vi.setSystemTime(start + 8990);
+      const paused = await c.host('pause', {});
+      expect(paused.status).toBe(200);
+      expect((await paused.json()).room.pausedAt).toBe(start + 9000);
+      expect([a.pausedAt, b.pausedAt]).toEqual([start + 9000, start + 9000]);
+      const board = await (await c.host('board')).json();
+      expect(board.rows.map(r => [r.costs.elapsedTicks, r.rank])).toEqual([[90, 1], [90, 1]]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('resamples lagging heats at the newest official tick and declines a continuously racing sample', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const start = 1_000_000;
+      vi.setSystemTime(start);
+      const c = await fixture();
+      const first = c.rooms.get((await (await c.join('A', 'T1')).json()).roomCode);
+      const second = c.rooms.get((await (await c.join('B', 'T26')).json()).roomCode);
+      await c.host('start', {});
+      const sample = tick => [{ ...row(1, null, tick >= 90 ? 2 : 1), costs: { elapsedTicks: tick } }];
+      first.campaignBoard.mockImplementation(async (_, asOf) => sample(Math.floor((asOf - start) / 100)));
+      second.campaignBoard.mockImplementation(async () => {
+        vi.setSystemTime(start + 9001);
+        return sample(90);
+      });
+      vi.setSystemTime(start + 8990);
+      const board = await (await c.host('board')).json();
+      expect(board.asOf).toBe(start + 9000);
+      expect(board.rows.map(r => [r.costs.elapsedTicks, r.rank])).toEqual([[90, 1], [90, 1]]);
+      expect(first.campaignBoard).toHaveBeenCalledTimes(2);
+      expect(second.campaignBoard).toHaveBeenCalledTimes(1);
+
+      vi.setSystemTime(start + 11_000);
+      const racing = async (_, asOf) => {
+        vi.setSystemTime(asOf + 100);
+        return sample((asOf - start) / 100 + 1);
+      };
+      first.campaignBoard.mockImplementationOnce(async () => sample(110)).mockImplementation(racing);
+      second.campaignBoard.mockImplementation(racing);
+      expect((await c.host('board')).status).toBe(503);
+      expect(first.campaignBoard).toHaveBeenCalledTimes(4);
+      expect(second.campaignBoard).toHaveBeenCalledTimes(3);
+      expect(first.campaignStandings).not.toHaveBeenCalled();
+      first.campaignBoard.mockResolvedValue(sample(113));
+      second.campaignBoard.mockResolvedValue(sample(113));
+      expect((await c.host('board')).status).toBe(200);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('pushes one shared sample per interval to every occupied heat, with private rows scoped by heat', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
@@ -285,6 +404,7 @@ describe('campaign enrollment and standings', () => {
       expect(c.ctx.storage.setAlarm).toHaveBeenLastCalledWith(1_010_000);
       const pushed = second.campaignStandings.mock.calls[0][0];
       expect(pushed).toMatchObject({ code: 'CABCDEF', final: false, total: 12, asOf: 1_000_000 });
+      for (const heat of [first, second]) expect(heat.campaignBoard).toHaveBeenCalledWith('CABCDEF', pushed.asOf);
       expect(pushed.top.map(r => r.rank)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
       expect(pushed.own.map(r => [r.id, r.rank])).toEqual([['T26', 12]]);
       expect(first.campaignStandings.mock.calls[0][0].own).toHaveLength(11);

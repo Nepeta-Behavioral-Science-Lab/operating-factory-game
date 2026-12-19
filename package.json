@@ -1,6 +1,6 @@
 {
   "name": "factory-ops-game",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Classroom factory idle game for operations management (working title)",
   "scripts": {
     "dev": "vite",

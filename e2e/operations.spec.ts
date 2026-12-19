@@ -32,6 +32,11 @@ for (const assistance of ['guided','standard','exam']) {
     await expect(page.locator('#ops [data-tab="plan"],#ops [data-tab="compare"]')).toHaveCount(assistance==='guided'?2:0);
     await expect(page.locator('#ops svg')).toHaveCount(assistance==='exam'?0:4);
     if (assistance==='guided') {
+      await page.locator('#ops [data-tab="flow"]').click();
+      const flow = page.locator('#ops [data-flow]');
+      const [source] = await flow.locator('select').selectOption({index: 1});
+      await flow.locator('button').click();
+      await expect(flow.locator('select')).toHaveValue(source);
       await page.locator('#ops [data-tab="replay"]').click();
       const replay = page.locator('#ops [data-replay]');
       await expect(replay.locator('svg').first()).toBeVisible();

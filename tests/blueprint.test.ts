@@ -52,7 +52,7 @@ describe('free play blueprints', () => {
     const act = (a: Action) => expect(applyAction(s, d, a).ok).toBe(true);
     act({ type: 'place', machine: 'extractor', x: 1, y: 2, dir: 0 });
     act({ type: 'setRate', x: 1, y: 2, perMin: 23 });
-    act({ type: 'setSupply', x: 1, y: 2, cards: 4, express: false });
+    act({ type: 'setSupply', id: getEntity(s, 1, 2)!.id, x: 1, y: 2, cards: 4, express: false });
     act({ type: 'place', machine: 'splitter', x: 3, y: 2, dir: 1 });
     act({ type: 'setRoute', x: 3, y: 2, mode: 'filter', filter: 'steel_sheet' });
     getEntity(s, 1, 2)!.progress = 8;

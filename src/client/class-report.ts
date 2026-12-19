@@ -6,8 +6,8 @@ const statusOrder = ['broken', 'noCash', 'blocked', 'starved', 'working'] as con
 const currentWip = (row: BoardRow) => row.costs?.stock === undefined ? tr('WIP now', '目前在製品') : tr('On site now','目前廠內存貨');
 const sold = () => tr('Good units sold', '售出良品數');
 const rates = () => tr(
-  'Throughput and lead time use good sales in the last 60 seconds, or elapsed time for shorter runs. A dash indicates missing data.',
-  '產出率與前置時間採最近 60 秒售出的良品計算，未滿 60 秒則採實際經過時間。長橫線表示尚無資料。',
+  'Live throughput and lead time use good sales in the last 60 seconds, or elapsed time for shorter runs. A dash indicates missing data.',
+  '即時產出率與前置時間採最近 60 秒售出的良品計算，未滿 60 秒則採實際經過時間。長橫線表示尚無資料。',
 );
 
 export const conditionHeading = () => tr('Factory snapshot', '工廠概況');
@@ -60,6 +60,24 @@ export function finalComparison(rows: BoardRow[], own: BoardRow, money: (n: numb
     metric(t('netWorth'), r => r.netWorth, money),
     metric(t('revenue'), r => r.revenue, money),
     metric(t('profit'), r => r.profit, money),
+    ...(own.costs?.operatingProfit === undefined ? [] : [
+      metric(t('operatingProfit'), r => r.costs?.operatingProfit, n => '$' + n.toFixed(2)),
+      metric(tr('Capital spent', '資本支出'), r => r.costs?.capitalSpent, money),
+    ]),
+    ...(own.costs?.elapsedTicks ? [
+      metric(tr('Round mean inventory', '全場平均存貨'), r =>
+        r.costs?.elapsedTicks && r.costs.inventoryTicks != null ? r.costs.inventoryTicks / r.costs.elapsedTicks : undefined,
+      n => n.toFixed(2)),
+    ] : []),
+    ...(own.manufacturedSold === undefined ? [] : [
+      metric(tr('Eligible good deliveries', '符合條件的自製良品交貨量'), r => r.manufacturedSold),
+      metric(tr('Returns on eligible products', '計分品項退貨量'), r => r.costs?.manufacturedReturns),
+      ...(own.costs?.manufacturedLeadTicks === undefined ? [] : [
+        metric(tr('Round lead time for eligible sales', '計分良品全場平均前置時間'), r =>
+          r.manufacturedSold && r.costs?.manufacturedLeadTicks != null
+            ? r.costs.manufacturedLeadTicks * TICK_MS / (1000 * r.manufacturedSold) : undefined, seconds),
+      ]),
+    ]),
     own.goodSold !== undefined || peer.goodSold !== undefined ? metric(sold(), r => r.goodSold) : '',
     metric(t('throughput'), r => r.throughputPerMin, n => n.toFixed(1) + t('perMin')),
     metric(t('lead'), r => r.throughputPerMin > 0 ? r.leadSec : undefined, seconds),

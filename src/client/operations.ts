@@ -57,16 +57,30 @@ export function trends(s: GameState) {
   <tbody>${h.slice().reverse().map(p=>`<tr><th>${time(p.tick)}</th><td>${fmt(p.rate)}</td><td>${fmt(p.wip)}</td><td>${fmt(p.lead)}</td><td>${fmt(p.profit)}</td></tr>`).join('')}</tbody></table></div></details>`;
 }
 
-function formula(s: GameState) {
-  const {p, predicted, error, reason} = littleCheck(s,data);
-  const note = reason === 'mixed' ? tr('Mixed products, losses or batch conversions can change the flow unit. Isolate one conserved flow before comparing.','多種品項、報廢或批量轉換會改變計量單位。請先隔離單一且單位守恆的流程。')
+export function formula(s: GameState, selected?: number) {
+  const origins = Object.values(s.entities).filter(e => ['extractor', 'purchaser'].includes(data.machines[e.type].kind));
+  const source = origins.find(e => e.id === selected)?.id;
+  const {p, predicted, error, reason} = littleCheck(s,data,source);
+  const picker = origins.length ? `<form data-flow><label>${tr('Flow to measure','觀測流程')}
+    <select name="source"><option value="">${tr('Whole factory','全廠')}</option>${origins.map(e =>
+      `<option value="${e.id}" ${e.id === source ? 'selected' : ''}>${stationLabel(s,e)} #${e.id}</option>`).join('')}</select></label>
+    <button type="submit">${tr('Measure','計算')}</button></form>` : '';
+  const note = reason === 'mixed' ? tr(
+    'A batch conversion, loss, mixed output or incomplete trace prevents a one-to-one comparison. Select a single source with one output per input and a full minute of loss-free records.',
+    '批量轉換、耗損、多種產出或紀錄不完整，無法進行一對一比較。請選擇單一來源，確認每件投入只產出一件，並累積一分鐘無耗損的紀錄。')
+    : reason === 'stranded' ? tr(
+      'Some inventory has no matching shipment or has waited longer than a minute. Check disconnected or blocked stations, or measure one source.',
+      '部分存貨沒有對應的出貨紀錄，或已等待超過一分鐘。請檢查未連接或受阻的機台，或選擇單一來源。')
     : reason === 'startup' ? tr('Collect a minute of observations and at least one sale.','請先累積一分鐘紀錄和至少一筆銷售。')
-    : reason === 'unstable' ? tr('The line is still changing. Wait for a stable interval before drawing conclusions.','產線仍在變化，請等到穩定後再判讀。')
-    : tr('Compare steady averages for the same flow. Items crossing the window boundary can cause small differences.','比較同一流程的穩定平均值。跨越觀測區間的物料可能造成小幅差異。');
-  return `<h3>${tr('Little’s Law','利特爾法則')}</h3><p>${meanInventory(s)} = ${tr('good sales per minute × mean lead time in seconds ÷ 60','每分鐘良品銷量 × 平均前置時間（秒）÷ 60')}</p>
-  <p class="ops-math">${fmt(p.rate)} × ${fmt(p.lead)} ÷ 60 = ${fmt(predicted)}</p>
-  <p>${meanInventory(s)} <b>${fmt(p.wip)}</b> · ${tr('Absolute difference','絕對差值')} <b>${fmt(error)}</b></p>
-  <p class="ops-callout">${note}</p>`;
+    : reason === 'unstable' ? tr('Flow or inventory is changing, or the gap is too large for a stable comparison. Check queues and wait for a steady interval.','流量或存貨仍在變動，或差距過大，無法穩定比較。請檢查排隊情形並等待流程穩定。')
+    : tr('Items crossing the window boundary can cause small differences.','跨越觀測區間的物料可能造成小幅差異。');
+  return `<h3>${tr('Little’s Law','利特爾法則')}</h3>${picker}
+    <p>${tr('Measure the past 60 seconds from release or receipt to sale. A selected source includes all of its one-to-one routes.',
+      '觀測近 60 秒從投料或收貨到售出的流程。單一來源包含其所有一對一路徑。')}</p>
+    <p>${meanInventory(s)} ≈ ${tr('good sales per minute × mean lead time in seconds ÷ 60','每分鐘良品銷量 × 平均前置時間（秒）÷ 60')}</p>
+    ${reason ? '' : `<p class="ops-math">${fmt(p.rate)} × ${fmt(p.lead)} ÷ 60 = ${fmt(predicted)}</p>
+    <p>${meanInventory(s)} <b>${fmt(p.wip)}</b> · ${tr('Absolute difference','絕對差值')} <b>${fmt(error)}</b></p>`}
+    <p class="ops-callout">${note}</p>`;
 }
 
 export function stationLabel(s: GameState,e: Entity) {
@@ -96,7 +110,8 @@ export function openOps(ctx: OpsContext) {
   const tabs: Record<string,[string,()=>string]> = {};
   if (access !== 'exam') tabs.trends = [tr('Trends','趨勢'),()=>trends(s)];
   tabs.stations = [tr('Station time','機台時間'),()=>stations(s,access,ctx.ended)];
-  if (access === 'guided') tabs.flow = [tr('Little’s Law','利特爾法則'),()=>formula(s)];
+  let source: number | undefined;
+  if (access === 'guided') tabs.flow = [tr('Little’s Law','利特爾法則'),()=>formula(s, source)];
   let before: number | undefined, after: number | undefined;
   let product: string | undefined, rate: number | undefined, level: number | undefined;
   if (access === 'guided') {
@@ -136,6 +151,7 @@ export function openOps(ctx: OpsContext) {
       notice = action && ctx.act(action) ? tr('Change applied locally.','已在本機套用變更。')
         : tr('Unable to apply. Check the values, available resources and competition status.', '無法套用，請檢查設定、可用資源及競賽狀態。');
     }
+    if (form.hasAttribute('data-flow')) source = Number(fd.get('source')) || undefined;
     if (form.hasAttribute('data-compare')) {
       before=Number(fd.get('before'));
       after=Number(fd.get('after'));

@@ -12,9 +12,35 @@ export function cancellationError(code: string, started: boolean, confirmation: 
   return confirmation === true ? null : 'Confirm cancellation of this competition.';
 }
 
-export const SCORING_MODES = ['worth', 'profit', 'throughput', 'quality', 'efficiency'] as const;
+export const SCORING_MODES = ['worth', 'profit', 'throughput', 'quality', 'efficiency', 'operating', 'roi', 'wip', 'lead', 'investment', 'balanced'] as const;
 export type Scoring = typeof SCORING_MODES[number];
 export const MIN_GOOD_SALES = 10;
+
+/** The same locally manufactured product and qualifying thresholds for every factory. */
+export interface Challenge {
+  item: string;
+  quantity: number;
+  minQuality: number;
+}
+
+export const requiresChallenge = (mode: string) => ['wip', 'lead', 'investment', 'balanced'].includes(mode);
+export const allowsChallenge = (mode: string) =>
+  requiresChallenge(mode) || ['throughput', 'quality', 'efficiency', 'operating', 'roi'].includes(mode);
+
+export function challengeError(value: unknown, mode = 'worth', maxTier = Infinity): string | null {
+  if (value === undefined) return requiresChallenge(mode) ? 'Choose a common product for this score.' : null;
+  if (!allowsChallenge(mode) || !value || typeof value !== 'object' || Array.isArray(value) ||
+      Object.keys(value).some(k => !['item', 'quantity', 'minQuality'].includes(k))) return 'Invalid product challenge.';
+  if (!('item' in value) || typeof value.item !== 'string' || !deliveryItems(maxTier, true).includes(value.item)) {
+    return 'Choose a manufactured product within the allowed tiers.';
+  }
+  if (!('quantity' in value) || typeof value.quantity !== 'number' || !Number.isSafeInteger(value.quantity) ||
+      value.quantity < 1) return 'Delivery quantity must be a positive whole number.';
+  if (mode === 'roi' && value.quantity < MIN_GOOD_SALES) return 'ROI requires at least 10 good deliveries.';
+  if (!('minQuality' in value) || typeof value.minQuality !== 'number' || !Number.isInteger(value.minQuality)
+      || value.minQuality < 0 || value.minQuality > 100) return 'Minimum quality must be a whole percentage from 0 to 100.';
+  return null;
+}
 
 /** Omitted in open-factory competitions, including rooms created by older hosts. */
 export interface DeliveryMission {
@@ -56,6 +82,7 @@ export function assistanceFor(room: Pick<RoomInfo, 'status' | 'assistance'> | nu
 export interface Scenario {
   advanced?: boolean;
   startCash?: number;
+  capitalBudget?: number;
   seed?: number;
   demand?: Record<string, number>;
   machineCosts?: Record<string, number>;
@@ -64,18 +91,19 @@ export interface Scenario {
   repairSec?: number;
 }
 
-export const SCENARIO_LIMITS = { startCash: 1_000_000_000, seed: 0xffffffff, demand: 100_000, machineCosts: 1_000_000, seconds: 86_400 };
+export const SCENARIO_LIMITS = { capitalBudget: 1_000_000_000, startCash: 1_000_000_000, seed: 0xffffffff, demand: 100_000, machineCosts: 1_000_000, seconds: 86_400 };
 
 export function scenarioError(value: unknown): string | null {
   if (value === undefined) return null;
   const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
   const integer = (v: unknown, min: number, max: number) => typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
   const limits = SCENARIO_LIMITS;
-  if (!record(value) || Object.keys(value).some(k => !['advanced','startCash','seed','demand','machineCosts','mtbfSec','repairSec'].includes(k))) {
+  if (!record(value) || Object.keys(value).some(k => !['advanced','startCash','capitalBudget','seed','demand','machineCosts','mtbfSec','repairSec'].includes(k))) {
     return 'Invalid scenario settings.';
   }
   if (value.advanced !== undefined && typeof value.advanced !== 'boolean') return 'Invalid advanced mode.';
   if (value.startCash !== undefined && !integer(value.startCash, 1, limits.startCash)) return 'Invalid starting budget.';
+  if (value.capitalBudget !== undefined && !integer(value.capitalBudget, 1, limits.capitalBudget)) return 'Invalid capital budget.';
   if (value.seed !== undefined && !integer(value.seed, 0, limits.seed)) return 'Invalid scenario seed.';
   if (value.mtbfSec !== undefined || value.repairSec !== undefined) {
     if (!integer(value.mtbfSec, 1, limits.seconds) || !integer(value.repairSec, 1, limits.seconds)) {
@@ -95,6 +123,7 @@ export function scenarioError(value: unknown): string | null {
 
 export interface RoomInfo {
   scoring?: Scoring;
+  challenge?: Challenge;
   scenario?: Scenario;
   assistance?: Assistance;
   campaignCode?: string;
@@ -155,6 +184,10 @@ export interface TeamInfo {
 }
 
 export interface BoardRow {
+  /** Most recent layout that shipped qualifying goods, for the final debrief. */
+  productiveLayout?: BoardRow['winnerLayout'] & { fromStock?: true };
+  /** Accepted share of the challenge product, as a percentage. */
+  qualityPct?: number;
   /** Final, read-only floor plan for the leading factory in a room. */
   winnerLayout?: {
     floors: import('../engine/engine').FloorState[];
@@ -163,10 +196,13 @@ export interface BoardRow {
   costs?: Pick<import('../engine/engine').Stats, 'materialCost'|'purchaseCost'|'runningCost'|'holdingCost'|'returnsCost'|'buildCost'|'made'|'defectsMade'|'scrapped'|'exits'> & {
     wages?: number; electricity?: number; kWh?: number; kgCO2?: number;
     stock?: number; ordersCompleted?: number; ordersMissed?: number;
+    /** Exact round totals used to check rankings and export the instructor report. */
+    capitalSpent?: number; operatingProfit?: number; manufacturedLeadTicks?: number;
+    elapsedTicks?: number; inventoryTicks?: number; manufacturedReturns?: number;
   };
-  /** Good sales of units whose final processing step took place here. */
+  /** Good locally made sales, restricted to the selected product in challenges. */
   manufacturedSold?: number;
-  /** Selected non-default score. Null means unqualified and rank zero. */
+  /** Selected non-default score. Round ratios for display only. Null means unqualified and rank zero. */
   score?: number | null;
   /** Authoritative deliveries and first completion time in ticks since room start. */
   mission?: { delivered: number; finishTick: number | null };
@@ -233,6 +269,7 @@ export type ClientMsg =
 
 export interface CreateRoomRequest {
   scoring?: Scoring;
+  challenge?: Challenge;
   scenario?: Scenario;
   assistance?: Assistance;
   capacity?: number;

@@ -61,3 +61,29 @@ test('host can combine an exam, scoring, seeded conditions and a manufacturing t
   await form.locator('[name=deliveryQuantity]').fill('25');
   expect(await submit()).toMatchObject({mission:{item:'steel_sheet',quantity:25,manufacturedOnly:true}});
 });
+
+test('two rapid server corrections trigger a trailing sync in an ordinary room', async ({ page }) => {
+  const state = serialize(createLevelGame(LEVELS[3], DEFAULT_DATA));
+  await page.addInitScript(() => localStorage.setItem('factory-ops-seat', JSON.stringify({
+    code: 'ABC234', playerId: 'p1', token: 'test', name: 'Test',
+  })));
+  let requests = 0;
+  let reject: (seq: number) => void;
+  await page.routeWebSocket(/\/ws\?/, ws => {
+    const serverTime = Date.now();
+    const room = {code:'ABC234', title:'Sync test', status:'running', teamSize:1, durationSec:600, startedAt:serverTime, playerCount:1};
+    ws.send(JSON.stringify({ t:'room', room, serverTime }));
+    ws.send(JSON.stringify({ t:'snapshot', state, serverTime }));
+    ws.onMessage(data => {
+      if (JSON.parse(String(data)).t === 'sync') requests++;
+    });
+    reject = seq => ws.send(JSON.stringify({ t:'ack', seq, tick:0, ok:false }));
+  });
+  await page.goto('/');
+  await page.locator('[data-menu="join-game"]').click();
+  await page.locator('[data-menu="rejoin"]').click();
+  await expect(page.locator('#level-panel')).toContainText('Sync test');
+  reject!(1);
+  reject!(2);
+  await expect.poll(() => requests).toBe(2);
+});

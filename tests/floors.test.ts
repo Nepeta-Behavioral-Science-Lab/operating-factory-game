@@ -96,6 +96,26 @@ describe('floors', () => {
     expect(s.occ[7 * s.width + 5]).toBe(-1);
   });
 
+  it.each(['lift_up', 'lift_down'])('%s rejects cargo at the landing but accepts it at the origin', machine => {
+    const s = createGame(map, 1, { openFloors: true });
+    const [origin, landing] = machine === 'lift_up' ? [1, 8] : [8, 1];
+    run(s, data, [
+      { type: 'place', machine, x: 3, y: origin, dir: 0 },
+      { type: 'place', machine: 'conveyor', x: 2, y: landing, dir: 0 },
+      { type: 'place', machine: 'conveyor', x: 2, y: origin, dir: 0 },
+      { type: 'place', machine: 'sales_dock', x: 4, y: landing, dir: 0 },
+    ]);
+    const wrongFloor = getEntity(s, 2, landing)!;
+    wrongFloor.belt = { item: 'copper_ore', progress: 0, birth: 0 };
+    stepMany(s, data, data.beltTicks + data.liftTicks);
+    expect(s.stats.exits).toBe(0);
+    expect(s.stats.runningCost).toBe(0);
+    getEntity(s, 2, origin)!.belt = { item: 'steel_scrap', progress: 0, birth: s.tick };
+    stepMany(s, data, data.beltTicks + data.liftTicks);
+    expect(s.stats.sold).toEqual({ steel_scrap: 1 });
+    expect(wrongFloor.belt?.item).toBe('copper_ore');
+  });
+
   it('needs a free landing and a floor to reach', () => {
     const s = createGame(map, 1, { openFloors: true });
     run(s, data, [{ type: 'place', machine: 'conveyor', x: 4, y: 8, dir: 0 }]);

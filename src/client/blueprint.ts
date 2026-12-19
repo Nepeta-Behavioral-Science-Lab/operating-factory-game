@@ -1,6 +1,6 @@
 // Session-local free-play tool. Only configuration is copied, never inventory, upgrades or staff.
 import {
-  applyAction, dimsOf, floorAt, machineCost,
+  applyAction, dimsOf, floorAt, getEntity, machineCost,
   type Action, type ActionResult, type Entity, type GameData, type GameState,
 } from '../engine';
 
@@ -19,15 +19,16 @@ export function copyBlueprint(s: GameState, d: GameData, selected: Entity[]): Bl
   return { pieces, cost: pieces.reduce((sum, e) => sum + machineCost(s, d.machines[e.type]), 0) };
 }
 
-function actions(d: GameData, p: Piece, pos: { x: number; y: number }): Action[] {
+function settings(d: GameData, p: Piece, { id, x, y }: Entity): Action[] {
+  const pos = { x, y };
   const kind = d.machines[p.type].kind;
-  const list: Action[] = [{ type: 'place', ...pos, machine: p.type, dir: p.dir }];
+  const list: Action[] = [];
   if (kind === 'converter' && p.recipe) list.push({ type: 'setRecipe', ...pos, recipe: p.recipe });
   if (kind === 'purchaser' && p.recipe) list.push({ type: 'setPurchase', ...pos, item: p.recipe });
   if (kind === 'splitter' || kind === 'merger') list.push({ type: 'setRoute', ...pos, mode: p.mode, filter: p.filter });
   if (p.bufferCap !== null) list.push({ type: 'setBufferCap', ...pos, cap: p.bufferCap });
   if (p.rateLimit !== null) list.push({ type: 'setRate', ...pos, perMin: p.rateLimit });
-  if (p.kanbanCards || p.express) list.push({ type: 'setSupply', ...pos, cards: p.kanbanCards ?? null, express: !!p.express });
+  if (p.kanbanCards || p.express) list.push({ type: 'setSupply', id, ...pos, cards: p.kanbanCards ?? null, express: !!p.express });
   if (p.outPorts !== null) list.push({ type: 'setPorts', ...pos, ports: p.outPorts });
   else if (p.outSides !== 1) list.push({ type: 'setOutputs', ...pos, sides: p.outSides });
   if (p.off) list.push({ type: 'setPower', ...pos, on: false });
@@ -46,7 +47,9 @@ export function pasteBlueprint(s: GameState, d: GameData, plan: Blueprint, ancho
     if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || x + w > floor.width || y < floor.y0 || y + h > floor.y0 + floor.height) {
       return { ok: false, error: 'Outside the map.' };
     }
-    for (const action of actions(d, p, { x, y })) {
+    const placed = applyAction(next, d, { type: 'place', x, y, machine: p.type, dir: p.dir });
+    if (!placed.ok) return placed;
+    for (const action of settings(d, p, getEntity(next, x, y)!)) {
       const result = applyAction(next, d, action);
       if (!result.ok) return result;
     }

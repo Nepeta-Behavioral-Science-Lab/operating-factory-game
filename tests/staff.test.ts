@@ -1,10 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_DATA as d, STARTER_MAP, applyAction, createGame, deserialize, getEntity, kpis,
   serialize, step, stepMany, type Entity, type GameState,
 } from '../src/engine';
 import { OPERATOR_LIMIT, operatorCount } from '../src/engine/staff';
-import { staffAction, staffHtml } from '../src/client/staff-controls';
+import { getLang, setLang } from '../src/client/i18n';
+import { powerHelp, staffAction, staffHtml } from '../src/client/staff-controls';
 
 const factory = (advanced = true) => createGame({
   id: 'staff', name: 'Staff', width: 24, height: 6, startCash: 2000, deposits: [], blocked: [],
@@ -107,4 +108,23 @@ describe('operator allocation and resources', () => {
     expect(kpis(s, d).operatingProfit).toBeGreaterThan(0);
     expect(s.cash - STARTER_MAP.startCash).toBeCloseTo(kpis(s, d).profit);
   });
+});
+
+it('explains metered standby and paid downtime in both languages', () => {
+  const previous = getLang();
+  vi.stubGlobal('document', { documentElement: {} });
+  try {
+    for (const lang of ['en', 'zh'] as const) {
+      setLang(lang);
+      const help = powerHelp(factory(), 'converter');
+      expect(help).toContain('10%');
+      expect(help).toContain(lang === 'en' ? 'wages' : '工資');
+      expect(powerHelp(factory(), 'extractor')).not.toContain(lang === 'en' ? 'wages' : '工資');
+      expect(powerHelp(factory(false), 'converter')).not.toContain('10%');
+      expect(powerHelp(factory(), 'elevator')).not.toContain('10%');
+    }
+  } finally {
+    setLang(previous);
+    vi.unstubAllGlobals();
+  }
 });

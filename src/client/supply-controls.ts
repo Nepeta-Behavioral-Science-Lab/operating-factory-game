@@ -3,7 +3,7 @@ import {
   supplierPrice, supplyLoad, type Action, type GameState,
 } from '../engine';
 import { itemName, machineName } from './i18n';
-import { safe, tr } from './ops-common';
+import { safe, stationInputs, stationTarget, tr } from './ops-common';
 
 export function supplyHtml(s: GameState): string {
   if (s.rules.advanced !== true) return '';
@@ -29,17 +29,18 @@ export function supplyHtml(s: GameState): string {
       <td>${load.used.get(e.id) ?? 0}</td><td>${dock ? e.inbound?.length ?? 0 : '—'}
       ${next ? `<small>${safe(itemName(next.item))} · ${wait || 0}${tr('s', '秒')}</small>` : ''}</td>
       <td><form><input type="hidden" name="supplyMode" value="source">
-      <input type="hidden" name="x" value="${e.x}"><input type="hidden" name="y" value="${e.y}">
+      ${stationInputs(e)}
       <label>${tr('Cards', '看板數')}${limit('cards', MAX_CARDS, e.kanbanCards)}</label>
       ${dock ? `<label>${tr('Supplier', '供應商')}<select name="express">${option(false)}${option(true)}</select></label>` : ''}
       ${apply}</form></td></tr>`;
   });
   return `<h3>${tr('Release limits', '投料上限')}</h3>
-    <p>${tr('CONWIP reserves one place for each unit in production and each paid order in transit. Finished stock is excluded. Reaching the limit pauses new releases and purchases. Existing work continues.',
-      '全廠在製品上限（CONWIP）計入生產中的每件物料與已付款的在途訂單，不含成品庫存。達上限時暫停投料與採購，現有工作繼續。')}</p>
+    <p>${tr('CONWIP reserves a card for each raw unit released or part ordered. Split pieces share the card. Assembly keeps all input cards. Each card returns when its last piece is shipped, stored as finished goods or discarded. At the limit, new releases wait. Allow enough cards to complete a batch.',
+      '每件投料或外購品占用一張全廠投料卡（CONWIP）。分批產出共用原卡，組裝保留所有投入卡。最後一件衍生品出貨、入成品庫或報廢後才歸還該卡。達上限時暫停新投料，請保留完成一批所需的卡數。')}</p>
     <form><input type="hidden" name="supplyMode" value="limit">
-      <label>${tr('CONWIP limit', '全廠在製品上限')}${limit('cap', MAX_CONWIP, s.conwip)}</label>${apply}
-      <span>${tr('In production', '生產中')} ${load.inPlant} + ${tr('In transit', '在途')} ${load.inbound} = ${load.reserved}</span></form>
+      <label>${tr('CONWIP limit (cards)', '全廠投料卡上限')}${limit('cap', MAX_CONWIP, s.conwip)}</label>${apply}
+      <span>${tr('Cards in production', '生產中卡數')} ${load.inProcessCards} + ${tr('In transit', '在途')} ${load.inbound} = ${load.reserved}</span></form>
+    <p>${tr('Physical WIP (pieces or active batches)', '實際在製品（件數或加工中批數）')} · ${load.inPlant}</p>
     <p>${tr('Each source uses one Kanban card per unit until consumption, disposal or exit. Transport and inspection hold the card. Leave a limit blank to remove it.',
       '每個來源每件物料占用一張看板，直到被消耗、報廢或離開生產線。運輸及檢驗期間仍占用看板。留空即解除上限。')}</p>
     ${rows.length ? `<div class="ops-scroll"><table><thead><tr><th>${tr('Source', '來源')}</th><th>${tr('Cards in use', '使用中')}</th>
@@ -54,7 +55,9 @@ export function supplyAction(form: FormData): Action | undefined {
   const limit = (name: string) => form.get(name) === '' ? null : Number(form.get(name));
   switch (form.get('supplyMode')) {
     case 'limit': return { type: 'setConwip', cap: limit('cap') };
-    case 'source': return { type: 'setSupply', x: Number(form.get('x')), y: Number(form.get('y')),
-      cards: limit('cards'), express: form.get('express') === '1' };
+    case 'source': {
+      const target = stationTarget(form);
+      if (target) return { type: 'setSupply', ...target, cards: limit('cards'), express: form.get('express') === '1' };
+    }
   }
 }

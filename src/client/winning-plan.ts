@@ -9,7 +9,15 @@ export function winningPlan(rows: BoardRow[]) {
   const layout = leader?.winnerLayout;
   if (!layout || !leader) return '';
   const name = leader.teamNo ? t('team')+' '+leader.teamNo : safe(leader.name);
-  return `<details class="winning-plan"><summary>${tr('Winning layout','冠軍配置')} · ${name}</summary>${layoutDrawing(layout)}</details>`;
+  const caption = leader.productiveLayout?.fromStock
+    ? tr('Layout with qualifying finished stock', '存有符合條件成品時的配置')
+    : leader.mission?.finishTick != null
+    ? tr('Layout at the delivery target', '達成交貨目標時的配置')
+    : tr('Layout at the last qualifying shipment', '最後一次符合條件的出貨配置');
+  const productive = leader.productiveLayout
+    ? `<h3>${caption}</h3>${layoutDrawing(leader.productiveLayout)}` : '';
+  return `<details class="winning-plan"><summary>${tr('Winning layout','冠軍配置')} · ${name}</summary>
+    ${productive}<h3>${tr('Closing layout', '比賽結束時的配置')}</h3>${layoutDrawing(layout)}</details>`;
 }
 
 export function layoutDrawing(layout: NonNullable<BoardRow['winnerLayout']>) {

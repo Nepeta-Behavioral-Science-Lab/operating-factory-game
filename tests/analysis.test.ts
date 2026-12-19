@@ -18,7 +18,10 @@ it('measures each tick once and flags startup and non-conserved flows', () => {
   expect(observed(e)).toMatchObject({total:1800,busy:0.25});
   expect(littleCheck(s,data)).toMatchObject({reason:null,predicted:3.75,error:0});
   expect(deserialize(serialize(s)).stats.history).toHaveLength(18);
-  expect(littleCheck(createLevelGame(LEVELS[1],data),data).reason).toBe('mixed');
+  const batch = createLevelGame(LEVELS[1],data);
+  expect(littleCheck(batch,data).reason).toBe('startup');
+  stepMany(batch,data,600);
+  expect(littleCheck(batch,data).reason).toBe('mixed');
   stepMany(s,data,11000);
   expect(s.stats.history).toHaveLength(120);
 });

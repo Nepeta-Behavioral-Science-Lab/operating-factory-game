@@ -12,7 +12,7 @@ export { Campaign };
 import { DurableObject } from 'cloudflare:workers';
 import { CREDIT_LIMIT_CHOICES, DEFAULT_CREDIT_LIMIT, DEFAULT_DATA, DEFAULT_DEFECT_RATE, DEFECT_RATE_CHOICES, EXPANSION_PRESETS, deserialize, expansionLayoutError, maxStartTier, serialize, type Action, type ExpansionLayout } from '../src/engine';
 import {
-  SCORING_MODES, scenarioError, CODE_ALPHABET, CODE_LENGTH, MAX_DURATION_MIN, MIN_DURATION_MIN, cancellationError, deliveryItems, deliveryMissionError, normaliseCode, teamSettingsError, MAX_CAMPAIGN_PLAYERS, MAX_CAMPAIGN_TEAMS, MAX_TEAM_SIZE, TICK_MS, isCampaignCode,
+  SCORING_MODES, challengeError, scenarioError, CODE_ALPHABET, CODE_LENGTH, MAX_DURATION_MIN, MIN_DURATION_MIN, cancellationError, deliveryItems, deliveryMissionError, normaliseCode, teamSettingsError, MAX_CAMPAIGN_PLAYERS, MAX_CAMPAIGN_TEAMS, MAX_TEAM_SIZE, TICK_MS, isCampaignCode,
   type BoardRow, type CampaignStandings, type ClientMsg, type CreateRoomRequest, type JoinResponse, type RoomInfo, type DeliveryMission, type ServerMsg,
 } from '../src/shared/protocol';
 import { MAPS, RoomCore, randomId, resultsCsv, studentRows, type PlayerRec, type RoomMeta, type TeamRec } from './room-core';
@@ -23,6 +23,7 @@ export interface RoomSettings {
   assistance?: CreateRoomRequest['assistance'];
   mission?: DeliveryMission;
   scoring?: CreateRoomRequest['scoring'];
+  challenge?: CreateRoomRequest['challenge'];
   teamSize: number;
   teamCount: number;
   lobbyPick: boolean;
@@ -83,6 +84,7 @@ export default {
         scenario: body.scenario,
         assistance: body.assistance ?? 'standard',
         scoring: body.mission ? undefined : body.scoring,
+        challenge: body.challenge,
         mission: body.mission && { item: body.mission.item, quantity: body.mission.quantity,
           ...(body.mission.manufacturedOnly && { manufacturedOnly: true }) },
         teamSize: Number(body.teamSize ?? 1),
@@ -114,6 +116,8 @@ export default {
       if (teams.mission && !deliveryItems(maxTier).includes(teams.mission.item)) {
         return json({ error: 'The mission item is above the maximum tier.' }, 400);
       }
+      const challengeErr = challengeError(teams.challenge, teams.scoring, maxTier);
+      if (challengeErr) return json({ error: challengeErr }, 400);
       let capacity = Number(body.capacity ?? MAX_CAMPAIGN_PLAYERS);
       if (campaign) {
         if (!Number.isInteger(teams.teamSize) || teams.teamSize < 1 || teams.teamSize > MAX_TEAM_SIZE) return json({ error: 'Invalid team size.' }, 400);
@@ -194,6 +198,7 @@ export class Room extends DurableObject<Env> {
       assistance: teams?.assistance ?? 'standard',
       mission: teams?.mission,
       scoring: teams?.scoring,
+      challenge: teams?.challenge,
       status: 'lobby', createdAt: now, startedAt: 0, endedAt: 0, seed: campaign?.seed ?? teams?.scenario?.seed ?? ((now ^ 0x5bd1e995) >>> 0),
       ...(campaign && { campaignCode: campaign.code, teamOffset: campaign.teamOffset }),
       teamSize: teams?.teamSize ?? 1, teamCount: teams?.teamCount ?? 0, lobbyPick: teams?.lobbyPick ?? true,
@@ -259,6 +264,30 @@ export class Room extends DurableObject<Env> {
     core.dirty.clear();
   }
 
+  /** A belt drag can generate many actions. Persist just the changed factory before each acknowledgement. */
+  private saveAction(factory: string, tick: number): boolean {
+    const core = this.core!;
+    const key = `s:${factory}`;
+    const kv = this.ctx.storage.kv;
+    try {
+      kv.put(key, serialize(core.states.get(factory)!));
+      core.dirty.delete(factory);
+      return true;
+    } catch {
+      // Restore the last accepted action and replay only elapsed simulation time.
+      // A retry or the next alarm must never commit the rejected change.
+      try {
+        const saved = kv.get<string>(key);
+        if (!saved) throw new Error('Missing factory checkpoint.');
+        core.states.set(factory, deserialize(saved));
+        core.advance(factory, tick);
+      } catch {
+        this.ctx.abort('Unable to recover the factory checkpoint.');
+      }
+      return false;
+    }
+  }
+
   /** Internal RPCs called by the campaign coordinator. They are not public HTTP routes. */
   async campaignInit(code: string, campaignCode: string, title: string, durationSec: number, settings: RoomSettings, seed: number, teamOffset = 0): Promise<boolean> {
     await this.load();
@@ -307,7 +336,7 @@ export class Room extends DurableObject<Env> {
       core.meta.clockRevision = revision;
       core.meta.startedAt = startedAt;
       core.meta.pausedAt = pausedAt;
-      core.advanceAll(Date.now(), 0);
+      core.advanceAll(Date.now());
       this.campaignStartPending = true;
     }
     if (startedAt && core.meta.status === 'lobby') {
@@ -347,11 +376,15 @@ export class Room extends DurableObject<Env> {
     return core.meta.frozenAt;
   }
 
-  async campaignBoard(code: string): Promise<BoardRow[]> {
+  async campaignBoard(code: string, asOf = Date.now()): Promise<BoardRow[]> {
     const core = await this.campaignCore(code);
     if (core.meta.status === 'cancelled') return [];
     if (core.meta.status === 'running') {
-      core.advanceAll(Date.now(), 0);
+      // An action can cross a tick boundary while the coordinator's RPC is in flight.
+      // No factory can rewind. Bring its peers up to the latest official tick instead.
+      let sample = Math.min(asOf, Date.now());
+      for (const state of core.states.values()) sample = Math.max(sample, core.meta.startedAt + state.tick * TICK_MS);
+      core.advanceAll(sample);
       this.save();
     }
     return core.leaderboard();
@@ -461,8 +494,10 @@ export class Room extends DurableObject<Env> {
       }
       return;
     }
-    const rows = core.leaderboard();
+    // A reconnect can trigger a board between alarms, just after one player has acted.
     const now = Date.now();
+    if (core.meta.status === 'running') core.advanceAll(now);
+    const rows = core.leaderboard();
     const final = core.meta.status === 'ended';
     const visible = studentRows(rows, final);
     const top = visible.slice(0, 10);
@@ -480,7 +515,9 @@ export class Room extends DurableObject<Env> {
     const core = this.core!;
     if (core.meta.status === 'cancelled') return;
     const s = core.states.get(core.factoryOf(playerId) ?? '');
-    if (s) this.send(ws, { t: 'snapshot', state: serialize(s), serverTime: Date.now() });
+    if (!s) return;
+    const { deliveredPlan, heldPlan, ...snapshot } = s;
+    this.send(ws, { t: 'snapshot', state: serialize(snapshot), serverTime: Date.now() });
   }
 
   private async cancelRoom(now: number) {
@@ -522,10 +559,11 @@ export class Room extends DurableObject<Env> {
     }
     if (this.finalSavePending) await this.finish(now);
     if (core.meta.status === 'running' && core.meta.pausedAt === undefined) {
-      if (core.timeUp(now) && core.meta.frozenAt === undefined) {
-        await this.finish(now);
+      if (core.timeUp(now)) {
+        // A host pause may still be in flight. Only the campaign coordinator can end a heat.
+        if (!core.meta.campaignCode) await this.finish(now);
       } else {
-        core.advanceAll(now);
+        if (core.meta.campaignCode) core.advanceAll(now);
         this.alarmCount++;
         this.broadcastBoard(this.alarmCount % SNAPSHOT_EVERY === 0);
         this.save();
@@ -533,7 +571,8 @@ export class Room extends DurableObject<Env> {
     }
     if (core.meta.status === 'running') {
       const endAt = core.meta.startedAt + core.meta.durationSec * 1000;
-      await this.ctx.storage.setAlarm(core.meta.frozenAt !== undefined || core.meta.pausedAt !== undefined ? now + TICK_ALARM_MS : Math.min(now + TICK_ALARM_MS, endAt + 50));
+      const waiting = core.meta.campaignCode || core.meta.pausedAt !== undefined;
+      await this.ctx.storage.setAlarm(waiting ? now + TICK_ALARM_MS : Math.min(now + TICK_ALARM_MS, endAt));
     } else {
       await this.ctx.storage.setAlarm(core.meta.createdAt + 3 * 24 * 3600 * 1000 + 1000);
     }
@@ -548,8 +587,8 @@ export class Room extends DurableObject<Env> {
 
     if (core.meta.campaignCode && !url.pathname.endsWith('/ws')) return json({ error: 'Use the campaign code.' }, 403);
     if (url.pathname.endsWith('/info') && req.method === 'GET') {
-      const { title, durationSec, mission, scoring, scenario, startTier, maxTier, status } = core.meta;
-      return json({ title, durationSec, mission, scoring, scenario, startTier, maxTier, ...(status === 'cancelled' && { status }) });
+      const { title, durationSec, mission, scoring, challenge, scenario, startTier, maxTier, status } = core.meta;
+      return json({ title, durationSec, mission, scoring, challenge, scenario, startTier, maxTier, ...(status === 'cancelled' && { status }) });
     }
 
     if (url.pathname.endsWith('/cancel') && req.method === 'POST') {
@@ -574,7 +613,7 @@ export class Room extends DurableObject<Env> {
       } catch {
         return json({ error: 'Invalid request.' }, 400);
       }
-      const r = core.join(name, now, team);
+      const r = core.join(name, Date.now(), team);
       if (!r.ok) return json({ error: r.error }, 400);
       await this.saveRoster();
       this.save();
@@ -585,7 +624,7 @@ export class Room extends DurableObject<Env> {
     if (url.pathname.endsWith('/results.csv')) {
       if (url.searchParams.get('key') !== core.meta.hostKey) return json({ error: 'Not allowed.' }, 403);
       if (core.meta.status === 'cancelled') return json({ error: 'This competition was cancelled.' }, 409);
-      if (core.meta.status === 'running') core.advanceAll(now, 0);
+      if (core.meta.status === 'running') core.advanceAll(now);
       return new Response(resultsCsv(core, core.leaderboard()), {
         headers: {
           'content-type': 'text/csv; charset=utf-8',
@@ -610,7 +649,7 @@ export class Room extends DurableObject<Env> {
       this.send(server, { t: 'room', room: role === 'host' ? core.infoFor(undefined, this.onlinePlayers()) : this.playerInfo(id), serverTime: now });
       if (role === 'player') {
         if (core.meta.status !== 'lobby') {
-          core.advance(core.factoryOf(id) ?? '', core.clockTick(now) - 1);
+          if (!core.meta.campaignCode || !core.timeUp(now)) core.advance(core.factoryOf(id) ?? '', core.clockTick(now));
           this.sendSnapshot(server, id);
         }
         if (core.meta.campaignCode) this.sendCampaignBoard(server, id);
@@ -699,7 +738,7 @@ export class Room extends DurableObject<Env> {
     }
     if (msg.t === 'sync') {
       if (core.meta.status !== 'lobby') {
-        core.advance(core.factoryOf(id) ?? '', core.clockTick(now) - 1);
+        if (!core.meta.campaignCode || !core.timeUp(now)) core.advance(core.factoryOf(id) ?? '', core.clockTick(now));
         this.sendSnapshot(ws, id);
         if (core.meta.campaignCode) this.sendCampaignBoard(ws, id);
       }
@@ -707,12 +746,13 @@ export class Room extends DurableObject<Env> {
     }
     if (msg.t === 'act') {
       if (core.timeUp(now)) {
-        await this.finish(now);
+        if (!core.meta.campaignCode) await this.finish(now);
         return this.send(ws, { t: 'ack', seq: msg.seq, ok: false, error: 'Time is up.', tick: core.clockTick(now) });
       }
       const r = core.act(id, msg.action as Action, msg.tick, now);
-      // A replay after hibernation must include every build the server acknowledged in a race.
-      if ((core.meta.mission || core.meta.campaignCode) && core.dirty.size) this.save();
+      if (r.ok && r.factory && !this.saveAction(r.factory, r.tick)) {
+        return this.send(ws, { t: 'ack', seq: msg.seq, ok: false, error: 'The change could not be saved. Please try again.', tick: r.tick });
+      }
       this.send(ws, { t: 'ack', seq: msg.seq, ok: r.ok, error: r.error, tick: r.tick });
       // Teammates (and the sender, whose view may have missed a teammate's change) get the shared factory.
       if (r.ok && r.factory && core.teamMode) this.queueTeamSync(r.factory);

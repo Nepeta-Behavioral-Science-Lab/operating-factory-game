@@ -9,6 +9,8 @@ import {
 import { floorAt, machineCost } from '../engine';
 import { copyBlueprint, pasteBlueprint, type Blueprint } from './blueprint';
 import { tr } from './ops-common';
+import { marketPolicyHtml } from './market-controls';
+import { powerHelp } from './staff-controls';
 import { drawHeat, heatControls, isStation, nextStation, type HeatMode } from './heatmap';
 import { advancedChoice, readScenario, scenarioBrief, scenarioFields } from './scenario';
 import { lessonFeedback } from './lesson-feedback';
@@ -21,7 +23,7 @@ import { FreePlayClock, decodeFreeSave } from './free-play-clock';
 import { FREE_SLOTS, FreeSaveSlots, type FreeSlot } from './free-save-slots';
 import { getIconPack, iconPacks, itemIcon, itemIconHtml, machineIcon, machineIconHtml, machineIconBox, setIconPack } from './icons';
 import {
-  assistanceFor, missionDelivered, MIN_GOOD_SALES, SCORING_MODES, CAMP_CODE_LENGTH, CODE_LENGTH, MAX_CAMPAIGN_PLAYERS, MAX_CAMPAIGN_TEAMS, MAX_DURATION_MIN, MAX_PLAYERS, MAX_TEAMS, MAX_TEAM_SIZE, MIN_DURATION_MIN, TICK_MS, deliveryItems, isCampaignCode, normaliseCompetitionCode, normaliseTeamCode,
+  allowsChallenge, requiresChallenge, assistanceFor, missionDelivered, MIN_GOOD_SALES, SCORING_MODES, CAMP_CODE_LENGTH, CODE_LENGTH, MAX_CAMPAIGN_PLAYERS, MAX_CAMPAIGN_TEAMS, MAX_DURATION_MIN, MAX_PLAYERS, MAX_TEAMS, MAX_TEAM_SIZE, MIN_DURATION_MIN, TICK_MS, deliveryItems, isCampaignCode, normaliseCompetitionCode, normaliseTeamCode,
   type BoardRow, type CreateRoomResponse, type DeliveryMission, type JoinResponse, type RoomInfo, type ServerMsg, type TeamInfo,
 } from '../shared/protocol';
 import {
@@ -55,6 +57,7 @@ type Mode =
     /** A snapshot has been applied on the current connection. */
     factoryReady: boolean;
     lastSync: number;
+    syncTimer?: number;
     shownEnd: boolean;
     boardPoll: number;
     boardFetching: boolean;
@@ -635,7 +638,7 @@ function renderCashAlert(waiting: number) {
   const title = onCredit ? t('cashCreditTitle') : t(limit > 0 ? 'cashCreditGoneTitle' : 'cashOutTitle');
   const body = onCredit
     ? t('cashCreditBody').replace('{left}', money(left)).replace('{limit}', money(limit))
-    : t('cashOutBody').replace('{n}', String(waiting));
+    : t(game.rules.advanced ? 'advancedCashOut' : 'cashOutBody').replace('{n}', String(waiting));
   setHtml(cashAlertEl, `<strong>${title}</strong> ${esc(body)} ${esc(pause)} ${assistance() === 'guided' ? esc(t('cashSellHint')) : ''}`);
 }
 
@@ -771,6 +774,11 @@ function renderLevelPanel() {
 /** " · running cost $X/min (idle $Y)" for a machine type; a lab's cost is per level and has no idle rate. */
 function runCostLabel(def: MachineDef): string {
   if (!def.runCostPerMin) return '';
+  if (game.rules.advanced && def.kind !== 'elevator') {
+    const fee = moneyExact(def.runCostPerMin) + t('perMin') + (def.kind === 'lab' ? t('perLevel') : '');
+    return ` · ${tr('Base running cost', '基本運轉成本')} ${fee} · ${def.kind === 'converter'
+      ? tr('wages and electricity extra', '工資與電費另計') : tr('electricity extra', '電費另計')}`;
+  }
   if (def.kind === 'lab') return ` · ${t('runCost')} ${money(def.runCostPerMin)}${t('perMin')}${t('perLevel')}`;
   return ` · ${t('runCost')} ${moneyExact(def.runCostPerMin)}${t('perMin')} (${t('idleCost')} ${moneyExact(def.runCostPerMin * data.idleCostShare)})`;
 }
@@ -785,13 +793,13 @@ function specHtml(type: string): string {
 
 /** The planner and live inspector use the same prices as the sales dock. */
 function marketTerms(q: ReturnType<typeof marketQuote>): string {
-  return esc(t('marketTerms').replace('{full}', moneyExact(q.fullPrice)).replace('{demand}', String(q.demand)).replace('{excess}', moneyExact(q.excessPrice)));
+  return (game.rules.advanced ? tr('Spot · ', '現貨 · ') : '') + esc(t('marketTerms').replace('{full}', moneyExact(q.fullPrice)).replace('{demand}', String(q.demand)).replace('{excess}', moneyExact(q.excessPrice)));
 }
 
 function marketHtml(item: string): string {
   const q = marketQuote(game, data, item);
-  const history = t('marketHistory').replace('{full}', String(q.fullSales)).replace('{excess}', String(q.excessSales));
-  return `<div class="market-price"><span>${t('marketNext')} · ${esc(itemName(item))}</span><strong class="${q.nextPrice < q.fullPrice ? 'neg' : ''}">${moneyExact(q.nextPrice)}</strong></div>
+  const history = t(game.rules.advanced ? 'spotHistory' : 'marketHistory').replace('{full}', String(q.fullSales)).replace('{excess}', String(q.excessSales));
+  return `${marketPolicyHtml(game, item)}<div class="market-price"><span>${t(game.rules.advanced ? 'spotQuote' : 'marketNext')} · ${esc(itemName(item))}</span><strong class="${q.nextPrice < q.fullPrice ? 'neg' : ''}">${moneyExact(q.nextPrice)}</strong></div>
     <div class="small">${marketTerms(q)}</div><div class="small muted">${esc(history)}</div>`;
 }
 
@@ -838,6 +846,7 @@ function workingTime(e: Entity) {
 
 function machineTimeHtml(e: Entity) {
   if (assistance() === 'exam') return `<div class="row"><span>${t('workingTime')}</span><span>${workingTime(e)}</span></div>`;
+  if (!e.times) return `<div class="row"><span>${t('util')}</span><span>—</span></div>`;
   const percent = Math.round(e.util * 100);
   return `<div class="row"><span>${t('util')}</span><span>${percent}%</span></div><div class="bar"><span style="width:${percent}%"></span></div>`;
 }
@@ -1164,7 +1173,7 @@ function rateLabel(v: number, cap: number): string {
 /** The on/off switch of a machine that has one; empty for belts, splitters, mergers and sales docks. */
 function powerButtonHtml(e: Entity): string {
   if (!hasPowerSwitch(data, e.type)) return '';
-  return `<button data-act="power" class="power ${e.off ? 'is-off' : 'is-on'}" aria-pressed="${!e.off}" title="${esc(t('powerInfo'))}">⏻ ${t(e.off ? 'switchOn' : 'switchOff')}</button>`;
+  return `<button data-act="power" class="power ${e.off ? 'is-off' : 'is-on'}" aria-pressed="${!e.off}" title="${esc(powerHelp(game, data.machines[e.type].kind))}">⏻ ${t(e.off ? 'switchOn' : 'switchOff')}</button>`;
 }
 
 function sellButtonHtml(e: Entity): string {
@@ -3741,7 +3750,7 @@ overlayEl.addEventListener('input', (ev) => {
   if (form?.dataset.form === 'join' && target.name === 'code') void previewRoom(form);
   if (form?.dataset.form !== 'host') return;
   if (target.name === 'assistance') updateAssistanceInfo(form);
-  if (target.name === 'scoring' || target.name === 'manufacturedOnly') {
+  if (['scoring', 'manufacturedOnly', 'challengeEnabled'].includes(target.name)) {
     updateScoringFields(form);
     updateTierFields(form);
   }
@@ -3961,10 +3970,20 @@ function roomTimeLeft(r: RoomInfo, offset = serverOffset): number {
 
 function requestSync() {
   if (mode.kind !== 'compete') return;
+  const competition = mode;
   const now = Date.now();
-  if (now - mode.lastSync < 1500) return;
-  mode.lastSync = now;
-  mode.net.send({ t: 'sync' });
+  // A second server correction during a drag needs a trailing snapshot too.
+  const wait = competition.lastSync + 1500 - now;
+  if (wait > 0) {
+    competition.syncTimer ??= window.setTimeout(() => {
+      competition.syncTimer = undefined;
+      if (mode === competition && competition.room?.status === 'running') requestSync();
+    }, wait);
+    return;
+  }
+  clearTimeout(competition.syncTimer);
+  competition.syncTimer = undefined;
+  if (competition.net.send({ t: 'sync' })) competition.lastSync = now;
 }
 
 function onCompeteMessage(m: ServerMsg) {
@@ -3991,6 +4010,9 @@ function onCompeteMessage(m: ServerMsg) {
         mode.snapshotDelivered = missionDelivered(s.stats, mode.room.mission);
       }
       mode.factoryReady = true;
+      // A snapshot can cross an optimistic placement still in flight. The
+      // server sends acks in order, so reconcile once the queued actions land.
+      if (mode.sent.size && mode.room?.status === 'running') requestSync();
       mode.sent.clear();
       if (tierChanged) viewFloor = s.rules.startTier ?? 1;
       if (resized || tierChanged) resize();
@@ -4121,6 +4143,7 @@ async function fetchCampaignBoardFallback(competition: Competition) {
 function leaveCompete() {
   if (mode.kind === 'compete') {
     clearTimeout(mode.boardPoll);
+    clearTimeout(mode.syncTimer);
     mode.net.close();
     // Until the next game is ready, the room snapshot must never be autosaved as Free Play.
     gameShown = false;
@@ -4147,17 +4170,27 @@ function tierRangeText(start = 1, max = highestTier): string {
   return t('tierRange').replace('{start}', String(start)).replace('{max}', String(max));
 }
 
-function scoringRule(mode = 'worth'): string {
-  return mode === 'worth' ? t('openFactoryRule') : t('scoreRule_' + mode).replace('{n}', String(MIN_GOOD_SALES));
+function scoringRule(mode = 'worth', target = false, budget?: number): string {
+  if (mode === 'worth') return t('openFactoryRule');
+  const parts = [t('scoreRule_' + mode)];
+  const minimum = ['quality', 'efficiency', 'roi'].includes(mode);
+  if (target) parts.push(t('challengeRule'));
+  else if (minimum) parts.push(t('scoreMinimum').replace('{n}', String(MIN_GOOD_SALES)));
+  if (target || minimum) parts.push(t('scoreTie'));
+  if (budget === undefined && ['roi', 'investment', 'balanced'].includes(mode)) parts.push(t('capitalRule'));
+  return parts.join(' ');
 }
 
-function competitionBrief(room: Pick<RoomInfo, 'mission' | 'scoring' | 'scenario' | 'durationSec' | 'startTier' | 'maxTier'>): string {
+function competitionBrief(room: Pick<RoomInfo, 'mission' | 'scoring' | 'challenge' | 'scenario' | 'durationSec' | 'startTier' | 'maxTier'>): string {
   const scoring = room.mission
     ? t('deliveryBrief').replace('{n}', String(room.mission.quantity))
       .replace('{item}', itemName(room.mission.item)).replace('{min}', String(room.durationSec / 60))
       + (room.mission.manufacturedOnly ? ' ' + t('manufacturedOnly') : '')
-    : scoringRule(room.scoring);
-  return `${scoring} ${tierRangeText(room.startTier, room.maxTier)}${scenarioBrief(room.scenario)}`;
+    : scoringRule(room.scoring, !!room.challenge, room.scenario?.capitalBudget);
+  const challenge = room.challenge;
+  const target = challenge ? t('challengeBrief').replace('{n}', String(challenge.quantity))
+    .replace('{item}', itemName(challenge.item)).replace('{q}', String(challenge.minQuality)) + ' ' : '';
+  return `${target}${scoring} ${tierRangeText(room.startTier, room.maxTier)}${scenarioBrief(room.scenario)}`;
 }
 
 function finishTime(row: BoardRow, ended: boolean): string {
@@ -4173,8 +4206,18 @@ function delivered(row: BoardRow, mission: DeliveryMission): string {
 
 function scoreText(row: BoardRow, mode: RoomInfo['scoring']): string {
   if (mode === 'profit') return money(row.profit);
-  if (row.score == null) return '—';
-  return row.score.toFixed(3) + (mode === 'quality' ? '%' : '');
+  if (row.score == null) return row.score === null ? t('scorePending') : '—';
+  if (mode === 'operating' || mode === 'investment') return moneyExact(row.score);
+  return row.score.toFixed(mode === 'balanced' ? 6 : 3)
+    + (mode === 'quality' || mode === 'roi' ? '%' : mode === 'lead' ? ' s' : '');
+}
+
+function targetProgress(row: BoardRow, target: NonNullable<RoomInfo['challenge']>): string {
+  // A value just below the threshold must not round up to an apparent pass.
+  const quality = row.qualityPct === undefined ? '—'
+    : row.qualityPct < target.minQuality && Number(row.qualityPct.toFixed(2)) === target.minQuality
+      ? '&lt;' + target.minQuality + '%' : row.qualityPct.toFixed(2) + '%';
+  return `${row.manufacturedSold ?? 0} / ${target.quantity} · ${quality} / ${target.minQuality}%`;
 }
 
 function boardTable(rows: BoardRow[], youId: string | undefined, full: boolean, room: RoomInfo | null): string {
@@ -4186,6 +4229,7 @@ function boardTable(rows: BoardRow[], youId: string | undefined, full: boolean, 
     : full ? [t('netWorth'), t('revenue'), t('throughput')+t('perMin'), room?.scenario?.advanced ? tr('On site','廠內存貨') : 'WIP', t('lead')] : [t('netWorth')];
   if (custom) {
     if (!full) columns.pop();
+    if (full && room.challenge) columns.unshift(t('challengeProgress'));
     columns.unshift(t('score_' + room.scoring));
   }
   if (full) columns.push(conditionHeading());
@@ -4194,7 +4238,7 @@ function boardTable(rows: BoardRow[], youId: string | undefined, full: boolean, 
     const cells = mission
       ? `<td>${delivered(r, mission)}</td><td>${finishTime(r, room.status === 'ended')}</td>`
       : custom && !full ? `<td>${scoreText(r, room.scoring)}</td>`
-      : `${custom ? `<td>${scoreText(r, room.scoring)}</td>` : ''}<td>${money(r.netWorth)}${full ? worthDetails(r) : ''}</td>${full
+      : `${custom ? `<td>${scoreText(r, room.scoring)}</td>` : ''}${room?.challenge ? `<td>${targetProgress(r, room.challenge)}</td>` : ''}<td>${money(r.netWorth)}${full ? worthDetails(r) : ''}</td>${full
         ? `<td>${money(r.revenue)}</td><td>${r.throughputPerMin.toFixed(1)}</td><td>${r.wip}</td><td>${r.throughputPerMin ? `${r.leadSec.toFixed(1)} s` : '—'}</td>` : ''}`;
     return `<tr class="${r.id === youId ? 'you' : ''}"><td>${r.rank || '—'}</td><td>${rowName(r, full)}</td>${cells}${full ? `<td>${factorySnapshot(r, !!mission, money)}</td>` : ''}</tr>`;
   }).join('');
@@ -4213,7 +4257,8 @@ function ownScore(row: BoardRow | undefined, room: RoomInfo | null, snapshotDeli
   if (room?.scoring && room.scoring !== 'worth') {
     const count = row.manufacturedSold;
     return `<div class="row"><span>${t('score_' + room.scoring)}</span><strong>${scoreText(row, room.scoring)}</strong></div>
-      ${count === undefined ? '' : `<div class="row"><span>${t('manufacturedSales')}</span><strong>${count}</strong></div>`}`;
+      ${room.challenge ? `<div class="row"><span>${esc(itemName(room.challenge.item))}</span><strong>${targetProgress(row, room.challenge)}</strong></div>`
+        : count === undefined ? '' : `<div class="row"><span>${t('manufacturedSales')}</span><strong>${count}</strong></div>`}`;
   }
   return `<div class="row"><span title="${t('netWorthHint')}">${t('netWorth')}</span><strong>${money(row.netWorth)}</strong></div>${worthDetails(row)}`;
 }
@@ -4250,6 +4295,8 @@ function renderCompetePanel() {
     <div class="goal">
       <div class="row"><span>${t('timeLeft')}</span><strong class="${r && r.status === 'running' && roomTimeLeft(r) < 60 ? 'urgent' : ''}">${r ? clock(roomTimeLeft(r)) : '…'}</strong></div>
       ${you ? `<div class="row"><span>${t('yourRank')}</span><strong>${you.rank || '—'} / ${b!.total}</strong></div>` : ''}
+      ${mode.factoryReady && r?.scenario?.capitalBudget !== undefined
+        ? `<div class="row"><span>${t('capitalRemaining')}</span><strong>${money(Math.max(0, r.scenario.capitalBudget - (game.stats.capitalSpent ?? 0)))}</strong></div>` : ''}
       ${ownScore(you, r, r?.status === 'running' ? mode.snapshotDelivered : undefined)}
     </div>
     <h3 class="board-heading">${t(campaign ? 'campaignBoard' : 'leaderboard')}${freshness}</h3>
@@ -4369,6 +4416,13 @@ function showHostSetup(previous?: RoomInfo) {
           <label class="inline-label">${t('deliveryQuantity')} <input name="deliveryQuantity" type="number" min="1" step="1" value="100" required></label>
           <p class="muted small">${t('deliveryRanking')}</p>
         </fieldset>
+        <label class="check" hidden><input type="checkbox" name="challengeEnabled"> ${t('challengeEnabled')}</label>
+        <fieldset class="mission-fields" data-challenge-fields disabled hidden>
+          <legend>${t('challengeEnabled')}</legend>
+          <label class="inline-label">${t('deliveryItem')} <select name="challengeItem" required>${deliveryItems(Infinity, true).map(id => `<option value="${id}" ${id === 'steel_sheet' ? 'selected' : ''}>${esc(itemName(id))}</option>`).join('')}</select></label>
+          <label class="inline-label">${t('challengeQuantity')} <input name="challengeQuantity" type="number" min="1" step="1" value="${MIN_GOOD_SALES}" required></label>
+          <label class="inline-label">${t('challengeQuality')} <input name="challengeQuality" type="number" min="0" max="100" step="1" value="90" required></label>
+        </fieldset>
         <p class="muted small" data-scoring-rule>${t('openFactoryRule')}</p>
         <label class="inline-label">${t('durationMin')} <input name="duration" type="number" min="${MIN_DURATION_MIN}" max="${MAX_DURATION_MIN}" value="20" required></label>
         <label class="inline-label">${t('format')} <select name="teamSize" data-team-size>${sizeOpts}</select></label>
@@ -4429,6 +4483,12 @@ function showHostSetup(previous?: RoomInfo) {
     field('defectRate').value = String(previous.defectRate);
     field('creditLimit').value = String(previous.creditLimit ?? 0);
     field('scoring').value = previous.scoring ?? 'worth';
+    if (previous.challenge) {
+      field('challengeEnabled').checked = true;
+      field('challengeItem').value = previous.challenge.item;
+      field('challengeQuantity').value = String(previous.challenge.quantity);
+      field('challengeQuality').value = String(previous.challenge.minQuality);
+    }
     if (previous.mission) {
       field('manufacturedOnly').checked = !!previous.mission.manufacturedOnly;
       field('scoring').value = 'delivery';
@@ -4454,7 +4514,16 @@ function updateScoringFields(form: HTMLFormElement) {
   fields.hidden = scoring !== 'delivery';
   fields.disabled = fields.hidden;
   const local = (form.elements.namedItem('manufacturedOnly') as HTMLInputElement).checked;
-  form.querySelector<HTMLElement>('[data-scoring-rule]')!.textContent = fields.hidden ? scoringRule(scoring)
+  const toggle = form.elements.namedItem('challengeEnabled') as HTMLInputElement;
+  const challenge = form.querySelector<HTMLFieldSetElement>('[data-challenge-fields]')!;
+  const quantity = form.elements.namedItem('challengeQuantity') as HTMLInputElement;
+  const required = requiresChallenge(scoring);
+  toggle.closest('label')!.hidden = required || !allowsChallenge(scoring);
+  challenge.hidden = !required && (!allowsChallenge(scoring) || !toggle.checked);
+  challenge.disabled = challenge.hidden;
+  quantity.min = scoring === 'roi' ? String(MIN_GOOD_SALES) : '1';
+  form.querySelector<HTMLElement>('[data-scoring-rule]')!.textContent = fields.hidden
+    ? scoringRule(scoring, !challenge.disabled)
     : t(local ? 'localCounting' : 'deliveryCounting');
 }
 
@@ -4465,11 +4534,13 @@ function updateTierFields(form: HTMLFormElement) {
   for (const option of Array.from(max.options)) option.disabled = Number(option.value) < Number(start.value);
 
   const local = (form.elements.namedItem('manufacturedOnly') as HTMLInputElement).checked;
-  const allowed = new Set(deliveryItems(Number(max.value), local));
-  const delivery = form.elements.namedItem('deliveryItem') as HTMLSelectElement;
-  const selected = delivery.value;
-  for (const option of Array.from(delivery.options)) option.disabled = !allowed.has(option.value);
-  if (!allowed.has(selected)) delivery.value = '';
+  for (const name of ['deliveryItem', 'challengeItem']) {
+    const allowed = new Set(deliveryItems(Number(max.value), name === 'challengeItem' || local));
+    const delivery = form.elements.namedItem(name) as HTMLSelectElement;
+    const selected = delivery.value;
+    for (const option of Array.from(delivery.options)) option.disabled = !allowed.has(option.value);
+    if (!allowed.has(selected)) delivery.value = '';
+  }
 }
 
 function competitionPath(code: string): string {
@@ -4492,7 +4563,7 @@ async function previewRoom(form: HTMLFormElement) {
   let cancelled = false;
   if (!campaign && code.length !== CODE_LENGTH) return;
   try {
-    const room = await api<Pick<RoomInfo, 'title' | 'durationSec' | 'mission' | 'scoring' | 'scenario' | 'teamSize' | 'teamCount' | 'lobbyPick' | 'startTier' | 'maxTier' | 'status'>>(`${competitionPath(code)}/info`);
+    const room = await api<Pick<RoomInfo, 'title' | 'durationSec' | 'mission' | 'scoring' | 'challenge' | 'scenario' | 'teamSize' | 'teamCount' | 'lobbyPick' | 'startTier' | 'maxTier' | 'status'>>(`${competitionPath(code)}/info`);
     if (!form.isConnected || normaliseCompetitionCode(input.value) !== code) return;
     if (room.status === 'cancelled') {
       cancelled = true;
@@ -4565,6 +4636,10 @@ async function submitHost(form: HTMLFormElement) {
       durationMin: Number(fd.get('duration')),
       assistance: fd.get('assistance') ?? 'standard',
       scoring: fd.get('scoring') === 'delivery' ? undefined : fd.get('scoring'),
+      challenge: fd.has('challengeItem') ? {
+        item: String(fd.get('challengeItem')), quantity: Number(fd.get('challengeQuantity')),
+        minQuality: Number(fd.get('challengeQuality')),
+      } : undefined,
       mission: fd.get('scoring') === 'delivery'
         ? { item: String(fd.get('deliveryItem')), quantity: Number(fd.get('deliveryQuantity')),
           ...(fd.get('manufacturedOnly') === 'on' && { manufacturedOnly: true }) } : undefined,

@@ -2,7 +2,7 @@
 // and later on the server (for official scores), so it must not depend on wall-clock
 // time, Math.random or platform-specific behaviour.
 
-import type { GameData, MachineDef, RecipeDef } from './data';
+import { DEFAULT_DATA, type GameData, type MachineDef, type RecipeDef } from './data';
 import type { BlockKind, MapDef } from './map';
 import { ESCALATION } from './expansion';
 import { recordDecision, validateReplay, type Replay } from './replay';
@@ -28,6 +28,10 @@ export interface Unit {
   manufactured?: true;
   /** Source whose pull card remains attached until consumption or exit. */
   kanbanSource?: number;
+  /** Releases whose CONWIP cards stay attached until their last piece exits. */
+  conwipCards?: number[];
+  /** Release station for a one-to-one flow, retained independently of pull cards. */
+  flowSource?: number;
 }
 
 export interface BeltSlot extends Unit {
@@ -53,11 +57,16 @@ export interface Entity {
   working: boolean;
   progress: number;
   pendingBirth: number;
+  pendingFlow?: number;
+  /** First tick with complete source traces (extractors and purchasing docks). */
+  flowSince?: number;
   pendingDefect: boolean;
   pendingManufactured?: true;
   belt: BeltSlot | null;
   /** Utilisation, exponential moving average over about 30 seconds (0 to 1). */
   util: number;
+  /** Sum of discounted sample weights. Missing in older snapshots. */
+  utilWeight?: number;
   /** Observed ticks by state since installation or the first supported save. */
   times?: Partial<Record<MachineStatus, number>>;
   status: MachineStatus;
@@ -73,6 +82,7 @@ export interface Entity {
   inbound?: { item: string; due: number }[];
   /** An inspector holds the same card through processing. */
   pendingSource?: number;
+  pendingCards?: number[];
   /** Remaining repair ticks while broken down. */
   brokenTicks: number;
   /** Planned stops use elapsed ticks. Protection only wears off during actual work. */
@@ -136,6 +146,8 @@ export interface Rules {
   defectRate?: number;
   /** Purchase prices used for both building and upgrading equipment. */
   machineCosts?: Record<string, number>;
+  /** Maximum gross investment in equipment, upgrades, Six Sigma and land. */
+  capitalBudget?: number;
   /** Market demand overrides (units per minute at full price). */
   demand?: Record<string, number>;
   /** Open the whole map at the start instead of selling its areas (expansion off). */
@@ -169,6 +181,8 @@ export interface ZoneState {
 export interface Stats {
   revenue: number;
   buildCost: number;
+  /** Gross investment. Reselling equipment or undoing a sale only affects net buildCost. */
+  capitalSpent?: number;
   runningCost: number;
   /** Advanced mode. Wages and electricity are included in runningCost. */
   wageCost?: number;
@@ -199,15 +213,19 @@ export interface Stats {
   sold: Record<string, number>;
   manufacturedSold?: Record<string, number>;
   manufacturedReturns?: number;
+  manufacturedReturnsByItem?: Record<string, number>;
+  /** Cumulative ticks from the oldest input to each good manufactured sale, including storage. */
+  manufacturedLeadTicks?: Record<string, number>;
   /** Good sales in the last minute. Legacy saves may lack price and lead time. */
-  recentSales: { tick: number; item: string; full?: boolean; order?: true; leadTicks?: number }[];
+  recentSales: { tick: number; item: string; full?: boolean; order?: true; leadTicks?: number; flowSource?: number }[];
   /** Lead times (ticks) of the last 100 sold units. */
   recentLead: number[];
   /** Only flow lessons collect a separate sample for their target product. */
   goalLead?: { item: string; ticks: number[] };
   /** One end-of-tick count per completed tick in the last minute. */
   wipWindow?: { values: number[]; next: number };
-  // Cumulative counters for Little's Law checks.
+  /** Latest loss or unit-changing transformation per source. Key 0 is untraced inventory. */
+  flowBreaks?: Record<number, number>;
   history?: FlowSample[];
   wipIntegral: number;
   exits: number;
@@ -255,6 +273,7 @@ export interface GameState {
   nextId: number;
   /** Limit on new releases across all sources. */
   conwip?: number;
+  nextCard?: number;
   stats: Stats;
   /** The last sale, kept for a short time so that it can be undone. */
   lastSold: SoldBatch | null;
@@ -282,13 +301,13 @@ export type Action =
   | { type: 'rotate'; x: number; y: number }
   | { type: 'sixSigma'; x: number; y: number }
   | { type: 'upgrade'; x: number; y: number }
-  | { type: 'service'; x: number; y: number }
+  | { type: 'service'; id: number; x: number; y: number }
   | { type: 'setRecipe'; x: number; y: number; recipe: string }
   | { type: 'setBufferCap'; x: number; y: number; cap: number | null }
   | { type: 'setRate'; x: number; y: number; perMin: number | null }
   | { type: 'setStaff'; id: number; x: number; y: number; staffed: boolean }
   | { type: 'setConwip'; cap: number | null }
-  | { type: 'setSupply'; x: number; y: number; cards: number | null; express: boolean }
+  | { type: 'setSupply'; id: number; x: number; y: number; cards: number | null; express: boolean }
   | { type: 'setPower'; x: number; y: number; on: boolean }
   | { type: 'setOutputs'; x: number; y: number; sides: number }
   | { type: 'setPorts'; x: number; y: number; ports: number | null }
@@ -400,6 +419,7 @@ export function createGame(map: MapDef, seed = 1, rules: Rules = {}): GameState 
     stats: {
       revenue: 0,
       buildCost: 0,
+      capitalSpent: 0,
       runningCost: 0,
       holdingCost: 0,
       materialCost: 0,
@@ -654,6 +674,21 @@ function newEntity(state: GameState, type: string, x: number, y: number, dir: Di
   };
 }
 
+/** New arrivals have either an original source card or a retained one-to-one source tag. */
+export const flowSource = (u: Unit) => u.flowSource ?? u.kanbanSource;
+
+/** Same population as unitsHeld. Paid supplier orders have not entered the factory yet. */
+export function visitHeld(e: Entity, visit: (source: number | undefined, birth: number) => void) {
+  if (e.working) visit(e.pendingFlow, e.pendingBirth);
+  if (e.belt) visit(flowSource(e.belt), e.belt.birth);
+  for (const u of e.outBuf) visit(flowSource(u), u.birth);
+  for (const key in e.inBuf) for (const u of e.inBuf[key]) visit(flowSource(u), u.birth);
+}
+
+function breakFlow(s: GameState, source: number | undefined) {
+  (s.stats.flowBreaks ??= {})[source ?? 0] = s.tick;
+}
+
 /** Sell machines for their refund and remember them (emptied) so the sale can be undone. */
 function sellEntities(state: GameState, data: GameData, list: Entity[]): void {
   let refund = 0;
@@ -661,11 +696,16 @@ function sellEntities(state: GameState, data: GameData, list: Entity[]): void {
   for (const e of list) {
     refund += Math.floor(e.spent * data.refundRate);
     state.stats.scrapped += unitsHeld(e) + (e.inbound?.length ?? 0);
+    visitHeld(e, source => breakFlow(state, source));
+    delete e.pendingFlow;
     delete e.inbound;
     delete e.pendingSource;
+    delete e.pendingCards;
     for (const c of entityCells(data, e)) state.occ[idx(state, c.x, c.y)] = -1;
     delete state.entities[idx(state, e.x, e.y)];
-    kept.push({ ...e, inBuf: {}, outBuf: [], working: false, progress: 0, releaseCredit: 0, pendingBirth: 0, pendingDefect: false, belt: null, util: 0, status: 'idle', brokenTicks: state.rules.advanced === true ? e.brokenTicks : 0 });
+    // Undo restores the same equipment, including any unfinished repairs.
+    kept.push({ ...e, inBuf: {}, outBuf: [], working: false, progress: 0, releaseCredit: 0, pendingBirth: 0,
+      pendingDefect: false, belt: null, status: e.off ? 'off' : e.brokenTicks ? 'broken' : 'idle' });
   }
   state.cash += refund;
   state.stats.buildCost -= refund;
@@ -802,6 +842,26 @@ export function applyAction(state: GameState, data: GameData, a: Action): Action
   return result;
 }
 
+/** A teammate may replace a station while its controls are open. */
+function stationForAction(state: GameState, a: Pick<Entity, 'id' | 'x' | 'y'>): Entity | undefined {
+  if (!Number.isInteger(a.x) || !Number.isInteger(a.y)) return;
+  const e = getEntity(state, a.x, a.y);
+  return e && e.id === a.id && e.x === a.x && e.y === a.y ? e : undefined;
+}
+
+/** Check all costs before committing a new investment. Sale refunds never replenish this budget. */
+function invest(state: GameState, cost: number, research = 0): string | null {
+  const spent = (state.stats.capitalSpent ?? 0) + cost;
+  if (state.rules.capitalBudget !== undefined && spent > state.rules.capitalBudget) return 'Capital budget exceeded.';
+  if (state.cash < cost) return 'Not enough money.';
+  if (state.rp < research) return 'Not enough research points.';
+  state.cash -= cost;
+  state.rp -= research;
+  state.stats.buildCost += cost;
+  state.stats.capitalSpent = spent;
+  return null;
+}
+
 function performAction(state: GameState, data: GameData, a: Action): ActionResult {
   switch (a.type) {
     case 'setFulfillment': {
@@ -836,11 +896,11 @@ function performAction(state: GameState, data: GameData, a: Action): ActionResul
       if (def.kind === 'purchaser' && purchasable(data, floor.id).length === 0) return { ok: false, error: 'Nothing can be bought on this floor.' };
       const i = idx(state, a.x, a.y);
       const cost = machineCost(state, def);
-      if (state.cash < cost) return { ok: false, error: 'Not enough money.' };
       const recipe = def.recipes?.find((r) => isUnlocked(state, data.recipes[r].research) || !!state.rules.allowed) ?? null;
-      state.cash -= cost;
-      state.stats.buildCost += cost;
+      const error = invest(state, cost);
+      if (error) return { ok: false, error };
       state.entities[i] = newEntity(state, def.id, a.x, a.y, dir, recipe, cost);
+      if (def.kind === 'extractor' || def.kind === 'purchaser') state.entities[i].flowSince = state.tick;
       if (state.rules.advanced === true && def.kind === 'converter') {
         state.entities[i].staffed = operatorCount(state) < OPERATOR_LIMIT;
       }
@@ -882,6 +942,7 @@ function performAction(state: GameState, data: GameData, a: Action): ActionResul
       let available = state.rules.advanced === true ? OPERATOR_LIMIT - operatorCount(state) : 0;
       for (const e of b.entities) {
         if (state.rules.advanced === true && e.staffed) e.staffed = available-- > 0;
+        if (e.flowSince !== undefined) e.flowSince = state.tick;
         const key = idx(state, e.x, e.y);
         state.entities[key] = e;
         for (const c of entityCells(data, e)) state.occ[idx(state, c.x, c.y)] = key;
@@ -912,11 +973,8 @@ function performAction(state: GameState, data: GameData, a: Action): ActionResul
       if (e.sixSigma || defectRateOf(state, e.type, e.level) <= SIX_SIGMA_RATE)
         return { ok: false, error: 'This machine already meets the quality target.' };
       const cost = upgradeCost(data.machines[e.type], e.level, state);
-      if (state.cash < cost) return { ok: false, error: 'Not enough money.' };
-      if (state.rp < SIX_SIGMA_RP) return { ok: false, error: 'Not enough research points.' };
-      state.cash -= cost;
-      state.rp -= SIX_SIGMA_RP;
-      state.stats.buildCost += cost;
+      const error = invest(state, cost, SIX_SIGMA_RP);
+      if (error) return { ok: false, error };
       e.spent += cost;
       e.sixSigma = true;
       return { ok: true };
@@ -928,17 +986,16 @@ function performAction(state: GameState, data: GameData, a: Action): ActionResul
       if (def.kind !== 'converter' && def.kind !== 'extractor' && def.kind !== 'inspector' && def.kind !== 'lab' && def.kind !== 'purchaser') return { ok: false, error: 'This cannot be upgraded.' };
       if (e.level >= data.maxLevel) return { ok: false, error: 'Already at maximum level.' };
       const cost = upgradeCost(def, e.level, state);
-      if (state.cash < cost) return { ok: false, error: 'Not enough money.' };
-      state.cash -= cost;
-      state.stats.buildCost += cost;
+      const error = invest(state, cost);
+      if (error) return { ok: false, error };
       e.spent += cost;
       e.level += 1;
       return { ok: true };
     }
     case 'service': {
       if (state.rules.advanced !== true) return { ok: false, error: 'Not available yet.' };
-      const e = getEntity(state, a.x, a.y);
-      if (!e) return { ok: false, error: 'No machine here.' };
+      const e = stationForAction(state, a);
+      if (!e) return { ok: false, error: 'This station has changed. Refresh the controls.' };
       const def = data.machines[e.type];
       if (def.kind !== 'converter' || !serviceAvailable(e)) return { ok: false, error: 'Not available yet.' };
       const cost = serviceCost(machineCost(state, def));
@@ -958,7 +1015,9 @@ function performAction(state: GameState, data: GameData, a: Action): ActionResul
       if (e.recipe === a.recipe) return { ok: true };
       if (state.rules.advanced === true) changeover(e, a.recipe, data.tickRate);
       state.stats.scrapped += unitsHeld(e) - (e.belt ? 1 : 0);
+      visitHeld(e, source => breakFlow(state, source));
       e.recipe = a.recipe;
+      delete e.pendingCards;
       e.inBuf = {};
       e.outBuf = [];
       e.working = false;
@@ -983,9 +1042,8 @@ function performAction(state: GameState, data: GameData, a: Action): ActionResul
     }
     case 'setSupply': {
       if (state.rules.advanced !== true) return { ok: false, error: 'Not available yet.' };
-      if (!Number.isInteger(a.x) || !Number.isInteger(a.y)) return { ok: false, error: 'No machine here.' };
-      const e = getEntity(state, a.x, a.y);
-      if (!e) return { ok: false, error: 'No machine here.' };
+      const e = stationForAction(state, a);
+      if (!e) return { ok: false, error: 'This station has changed. Refresh the controls.' };
       const kind = data.machines[e.type].kind;
       if (kind !== 'extractor' && kind !== 'purchaser') return { ok: false, error: 'Choose an extractor or purchasing dock.' };
       if (typeof a.express !== 'boolean' || (a.express && kind !== 'purchaser')) return { ok: false, error: 'Only purchasing docks buy parts.' };
@@ -1006,8 +1064,8 @@ function performAction(state: GameState, data: GameData, a: Action): ActionResul
       return { ok: true };
     }
     case 'setStaff': {
-      const e = getEntity(state, a.x, a.y);
-      if (state.rules.advanced !== true || !e || e.id !== a.id || a.x !== e.x || a.y !== e.y
+      const e = stationForAction(state, a);
+      if (state.rules.advanced !== true || !e
           || data.machines[e.type].kind !== 'converter' || typeof a.staffed !== 'boolean') {
         return { ok: false, error: 'Choose a processing machine in advanced mode.' };
       }
@@ -1057,9 +1115,8 @@ function performAction(state: GameState, data: GameData, a: Action): ActionResul
       if (z.bought) return { ok: false, error: 'This area is already yours.' };
       if (z.research && !state.researched.includes(z.research)) return { ok: false, error: 'Research the prerequisites first.' };
       const price = zonePrice(state, z);
-      if (state.cash < price) return { ok: false, error: 'Not enough money.' };
-      state.cash -= price;
-      state.stats.buildCost += price;
+      const error = invest(state, price);
+      if (error) return { ok: false, error };
       z.bought = true;
       z.paid = price;
       for (const i of z.cells) state.locked[i] = false;
@@ -1127,7 +1184,12 @@ function sell(state: GameState, data: GameData, u: Unit) {
     state.cash -= cost;
     s.returnsCost += cost;
     s.defectsShipped += 1;
-    if (u.manufactured) s.manufacturedReturns = (s.manufacturedReturns ?? 0) + 1;
+    breakFlow(state, flowSource(u));
+    if (u.manufactured) {
+      s.manufacturedReturns = (s.manufacturedReturns ?? 0) + 1;
+      const returns = s.manufacturedReturnsByItem ??= {};
+      returns[u.item] = (returns[u.item] ?? 0) + 1;
+    }
     return;
   }
   const order = state.rules.advanced === true && state.market && fillOrder(state.market, u, state.tick, data);
@@ -1136,12 +1198,14 @@ function sell(state: GameState, data: GameData, u: Unit) {
   state.rp += price * data.researchPerRevenue;
   s.revenue += price;
   s.sold[u.item] = (s.sold[u.item] ?? 0) + 1;
+  const lead = state.tick - u.birth;
   if (u.manufactured) {
     const sales = s.manufacturedSold ??= {};
     sales[u.item] = (sales[u.item] ?? 0) + 1;
+    const leads = s.manufacturedLeadTicks ??= {};
+    leads[u.item] = (leads[u.item] ?? 0) + lead;
   }
-  const lead = state.tick - u.birth;
-  s.recentSales.push({ tick: state.tick, item: u.item, ...(order ? { order: true as const } : { full: price === item.price }), leadTicks: lead });
+  s.recentSales.push({ tick: state.tick, item: u.item, ...(order ? { order: true as const } : { full: price === item.price }), leadTicks: lead, flowSource: flowSource(u) });
   s.recentLead.push(lead);
   if (s.recentLead.length > 100) s.recentLead.shift();
   if (s.goalLead?.item === u.item) {
@@ -1169,7 +1233,8 @@ function accept(state: GameState, data: GameData, x: number, y: number, u: Unit,
       t.belt = { ...u, progress: 0 };
       return true;
     case 'elevator':
-      if (t.belt) return false;
+      // The landing occupies a cell on the other floor for discharge only.
+      if (x !== t.x || y !== t.y || t.belt) return false;
       if (travel === (t.dir + 2) % 4) return false;
       t.belt = { ...u, progress: 0 };
       return true;
@@ -1219,6 +1284,7 @@ function accept(state: GameState, data: GameData, x: number, y: number, u: Unit,
       if (u.defect) {
         // The machine finds the defective part as it loads it and scraps it (internal failure):
         // the material and the work already put into it are lost, but it does not spoil the batch.
+        breakFlow(state, flowSource(u));
         state.stats.defectsScrapped += 1;
         state.stats.scrapped += 1;
         return true;
@@ -1398,6 +1464,11 @@ function pushMerger(state: GameState, data: GameData, e: Entity, rel: number) {
   }
 }
 
+function newCard(state: GameState) {
+  state.nextCard = (state.nextCard ?? 0) + 1;
+  return state.nextCard;
+}
+
 function stepConverter(state: GameState, data: GameData, e: Entity, speed: number): boolean {
   if (!e.recipe) {
     e.status = 'idle';
@@ -1412,44 +1483,60 @@ function stepConverter(state: GameState, data: GameData, e: Entity, speed: numbe
       e.status = 'starved';
       return false;
     }
-    if (e.outBuf.length + outN > outCap) {
+    // Unloading can overlap the next cycle as soon as an output slot opens.
+    if (e.outBuf.length >= outCap) {
       e.status = 'blocked';
       return false;
     }
+    // Before a first transformation each release is a single, anonymous
+    // card. Assign IDs when pieces first need to share or combine them.
+    const cards = state.rules.advanced ? new Set<number>() : undefined;
+    const single = outN === 1 && Object.values(recipe.inputs).reduce((sum, n) => sum + n, 0) === 1;
+    e.pendingFlow = undefined;
     let birth = Infinity;
     let defect = false;
     for (const [item, n] of Object.entries(recipe.inputs)) {
       for (const u of e.inBuf[item].splice(0, n)) {
+        if (cards) {
+          if (u.conwipCards?.length) for (const id of u.conwipCards) cards.add(id);
+          else cards.add(newCard(state));
+        }
+        if (single) e.pendingFlow = flowSource(u);
+        else breakFlow(state, flowSource(u));
         birth = Math.min(birth, u.birth);
         defect ||= !!u.defect;
       }
     }
     e.working = true;
     e.progress = 0;
+    if (cards) e.pendingCards = [...cards];
     e.pendingBirth = birth;
     e.pendingDefect = defect;
   }
-  if (e.progress < recipe.ticks) {
-    e.progress = Math.min(recipe.ticks, e.progress + speed);
-    e.status = 'working';
-    if (e.progress < recipe.ticks) return true;
-  }
-  if (e.outBuf.length + outN > outCap) {
+  // Reserve room for the complete batch before its final paid tick. Waiting
+  // leaves this work in process and incurs no extra processing time or cost.
+  if (e.progress + speed >= recipe.ticks && e.outBuf.length + outN > outCap) {
     e.status = 'blocked';
     return false;
   }
+  e.status = 'working';
+  e.progress += speed;
+  if (e.progress < recipe.ticks) return true;
+  // An older save may already have one unlabelled batch in progress.
+  if (state.rules.advanced && !e.pendingCards) e.pendingCards = [newCard(state)];
   const rate = defectRateOf(state, e.type, e.level, e.sixSigma);
   for (const [item, n] of Object.entries(recipe.outputs)) {
     for (let i = 0; i < n; i++) {
       const defect = e.pendingDefect || (rate > 0 && nextRandom(state) < rate);
       state.stats.made += 1;
       if (defect) state.stats.defectsMade += 1;
-      e.outBuf.push({ item, birth: e.pendingBirth, manufactured: true, ...(defect && { defect: true }) });
+      e.outBuf.push({ item, birth: e.pendingBirth, flowSource: e.pendingFlow, manufactured: true, ...(defect && { defect: true }),
+        ...(e.pendingCards && { conwipCards: e.pendingCards }) });
     }
   }
   e.working = false;
+  if (e.pendingCards) delete e.pendingCards;
   e.progress = 0;
-  e.status = 'working';
   return true;
 }
 
@@ -1469,6 +1556,7 @@ export function extractorSource(state: GameState, data: GameData, e: Entity): { 
 /** An extractor or purchasing dock waits between full-speed cycles. Waiting
  * for the release schedule, output space or funds is idle time. */
 function stepRelease(state: GameState, data: GameData, e: Entity, def: MachineDef, speed: number, load?: SupplyLoad): boolean {
+  e.flowSince ??= state.tick; // Older saves begin tracing when the source first runs.
   const buying = def.kind === 'purchaser';
   const advanced = state.rules.advanced === true;
   if (advanced && buying) receiveParts(e, state.tick, EXTRACTOR_OUT_CAP);
@@ -1524,7 +1612,7 @@ function stepRelease(state: GameState, data: GameData, e: Entity, def: MachineDe
     const delay = e.express ? SUPPLIER_SECONDS.express : SUPPLIER_SECONDS.normal;
     orderPart(e, item, state.tick + delay * data.tickRate);
   } else {
-    e.outBuf.push({ item, birth: state.tick, ...(advanced && { kanbanSource: e.id }) });
+    e.outBuf.push({ item, birth: state.tick, ...(advanced ? { kanbanSource: e.id } : { flowSource: e.id }) });
   }
   e.progress = 0;
   return true;
@@ -1564,9 +1652,12 @@ function stepLab(state: GameState, data: GameData, e: Entity, def: MachineDef, s
     const q = e.inBuf.any;
     if (!q || q.length === 0) return funded;
     const u = q.shift()!;
+    if (state.rules.advanced) e.pendingCards = u.conwipCards;
     e.working = true;
     e.progress = 0;
     e.pendingDefect = !!u.defect;
+    e.pendingFlow = flowSource(u);
+    e.pendingBirth = u.birth;
     e.recipe = u.item; // remembers the item under study
   }
   e.progress = Math.min(need, e.progress + speed);
@@ -1578,6 +1669,8 @@ function stepLab(state: GameState, data: GameData, e: Entity, def: MachineDef, s
     state.rp += pts;
     state.stats.labPoints += pts;
   }
+  if (e.pendingCards) delete e.pendingCards;
+  breakFlow(state, e.pendingFlow);
   state.stats.labUnits += 1;
   e.working = false;
   e.recipe = null;
@@ -1597,9 +1690,11 @@ function stepInspector(state: GameState, data: GameData, e: Entity, def: Machine
       return false;
     }
     const u = q.shift()!;
+    if (state.rules.advanced) e.pendingCards = u.conwipCards;
     e.working = true;
     e.progress = 0;
     e.pendingBirth = u.birth;
+    e.pendingFlow = flowSource(u);
     e.pendingManufactured = u.manufactured;
     if (state.rules.advanced === true) e.pendingSource = u.kanbanSource;
     e.pendingDefect = !!u.defect;
@@ -1615,13 +1710,16 @@ function stepInspector(state: GameState, data: GameData, e: Entity, def: Machine
     return false;
   }
   if (e.pendingDefect) {
+    breakFlow(state, e.pendingFlow);
     state.stats.defectsCaught += 1;
     state.stats.scrapped += 1;
   } else {
-    e.outBuf.push({ item: e.recipe!, birth: e.pendingBirth, manufactured: e.pendingManufactured,
+    e.outBuf.push({ item: e.recipe!, birth: e.pendingBirth, flowSource: e.pendingFlow, manufactured: e.pendingManufactured,
+      ...(e.pendingCards && { conwipCards: e.pendingCards }),
       ...(e.pendingSource !== undefined && { kanbanSource: e.pendingSource }) });
   }
   e.working = false;
+  if (e.pendingCards) delete e.pendingCards;
   e.progress = 0;
   e.status = 'working';
   return true;
@@ -1674,9 +1772,14 @@ function stepTransport(state: GameState, data: GameData, entities: Entity[]): nu
   return cost;
 }
 
+const UTIL_SECONDS = 30;
+function measuredTicks(e: Entity): number {
+  return Object.values(e.times ?? {}).reduce((sum, ticks) => sum + ticks, 0);
+}
+
 /** Advance the simulation by one tick. */
 export function step(state: GameState, data: GameData): void {
-  const alpha = 1 / (data.tickRate * 30);
+  const alpha = 1 / (data.tickRate * UTIL_SECONDS);
   const entities = Object.values(state.entities);
   let runCostPerTick = 0;
   const advanced = state.rules.advanced === true;
@@ -1729,8 +1832,10 @@ export function step(state: GameState, data: GameData): void {
     }
     const times = e.times ??= {};
     times[e.status] = (times[e.status] ?? 0) + 1;
-    e.util += ((busy ? 1 : 0) - e.util) * alpha;
-    // A lab pays its own cost (see stepLab). A switched-off machine costs nothing.
+    // Normalise only over real samples. A newly installed machine has no prior idle time.
+    e.utilWeight = (e.utilWeight ?? 0) * (1 - alpha) + 1;
+    e.util += ((busy ? 1 : 0) - e.util) / e.utilWeight;
+    // A lab pays its own fee. Power-off stops equipment charges, but assigned staff still earn wages.
     const fullPerTick = def.kind === 'lab' || e.off ? 0 : def.runCostPerMin / (60 * data.tickRate);
     runCostPerTick += fullPerTick * (busy ? 1 : data.idleCostShare);
     if (e.outBuf.length) outputs.push(e);
@@ -1765,6 +1870,9 @@ export function step(state: GameState, data: GameData): void {
   window.values[window.next] = wip;
   window.next = (window.next + 1) % (60 * data.tickRate);
   const minuteAgo = state.tick - 60 * data.tickRate;
+  if (s.flowBreaks && state.tick % (60 * data.tickRate) === 0) {
+    for (const id in s.flowBreaks) if (s.flowBreaks[id] <= minuteAgo) delete s.flowBreaks[id];
+  }
   while (s.recentSales.length && s.recentSales[0].tick <= minuteAgo) s.recentSales.shift();
   if (state.tick % data.tickRate === 0) checkMilestones(state, data);
   state.tick += 1;
@@ -1802,7 +1910,7 @@ export interface Kpis {
   wip: number;
   wipAvg: number;
   avgLeadSec: number;
-  /** Most utilised production station above 85%. Check its queues to diagnose a constraint. */
+  /** Most utilised station above 85% after 30 seconds of observations. Check its queues to diagnose a constraint. */
   bottleneckId: number | null;
   minutes: number;
 }
@@ -1842,7 +1950,8 @@ export function kpis(state: GameState, data: GameData): Kpis {
   for (const k in state.entities) {
     const e = state.entities[k];
     const kind = data.machines[e.type].kind;
-    if (!e.off && (kind === 'converter' || kind === 'extractor' || kind === 'purchaser' || kind === 'inspector') && e.util > best) {
+    if (!e.off && (kind === 'converter' || kind === 'extractor' || kind === 'purchaser' || kind === 'inspector')
+        && e.util > best && measuredTicks(e) >= data.tickRate * UTIL_SECONDS) {
       best = e.util;
       bottleneckId = e.id;
     }
@@ -1903,6 +2012,14 @@ export function deserialize(json: string): GameState {
   s.stats.defectsMade ??= 0;
   for (const k in s.entities) {
     const e = s.entities[k];
+    // Previous saves started the exponential average at zero. Recover the
+    // weight of the actual observations when the recorded times are available.
+    if (e.utilWeight === undefined && e.times) {
+      const alpha = 1 / (DEFAULT_DATA.tickRate * UTIL_SECONDS);
+      const mass = 1 - (1 - alpha) ** measuredTicks(e);
+      e.utilWeight = mass / alpha;
+      e.util = mass > 0 ? Math.min(1, e.util / mass) : 0;
+    }
     e.bufferCap ??= null;
     e.rateLimit ??= null;
     e.brokenTicks ??= 0;

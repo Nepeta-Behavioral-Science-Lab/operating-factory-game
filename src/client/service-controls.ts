@@ -4,7 +4,7 @@ import {
   breakdownFor, serviceAvailable, serviceCost,
 } from '../engine/service';
 import { itemName, machineName, recipeName, statusName } from './i18n';
-import { safe, tr } from './ops-common';
+import { safe, stationInputs, stationTarget, tr } from './ops-common';
 
 const seconds = (ticks: number) => (ticks / data.tickRate).toFixed(1) + tr(' s', ' 秒');
 
@@ -24,8 +24,7 @@ function serviceRow(s: GameState, e: Entity): string {
   const cost = serviceCost(machineCost(s, def));
   const enabled = serviceAvailable(e) && s.cash >= cost;
   const button = `<form data-service>
-    <input type="hidden" name="serviceX" value="${safe(e.x)}">
-    <input type="hidden" name="serviceY" value="${safe(e.y)}">
+    ${stationInputs(e)}
     <button type="submit" ${enabled ? '' : 'disabled'}>${tr('Service', '保養')} $${cost}</button>
   </form>`;
   return `<tr>
@@ -60,8 +59,6 @@ export function serviceHtml(s: GameState): string {
 }
 
 export function serviceAction(form: FormData): Action | undefined {
-  const x = form.get('serviceX'), y = form.get('serviceY');
-  if (typeof x !== 'string' || typeof y !== 'string' || !/^\d+$/.test(x) || !/^\d+$/.test(y)) return;
-  if (!Number.isSafeInteger(Number(x)) || !Number.isSafeInteger(Number(y))) return;
-  return { type: 'service', x: Number(x), y: Number(y) };
+  const target = stationTarget(form);
+  if (target) return { type: 'service', ...target };
 }

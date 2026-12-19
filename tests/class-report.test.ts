@@ -23,7 +23,7 @@ it('aggregates machine states and strips live teaching data without changing the
   for (const x of [3, 5]) {
     expect(core.act(player.player.id, { type: 'place', machine: 'melter', x, y: 2, dir: 0 }, 0, 1000).ok).toBe(true);
   }
-  core.advanceAll(5000, 0);
+  core.advanceAll(5000);
   const rows = core.leaderboard();
   expect(rows[0]).toMatchObject({ condition: { starved: 2, blocked: 0, working: 0 }, goodSold: 0 });
   const visible = studentRows(rows, false);

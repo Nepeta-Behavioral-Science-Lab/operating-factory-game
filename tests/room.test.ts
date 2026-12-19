@@ -82,17 +82,43 @@ describe('competition room', () => {
     expect(r.meta.status).toBe('ended');
   });
 
-  it('applies an action at the tick the client proposed, or at the clock if that is in the past', () => {
+  it('timestamps actions on receipt even when client predictions are slightly ahead or behind', () => {
     const r = new RoomCore(meta());
     const a = r.join('Amy', T0);
     if (!a.ok) throw new Error();
     r.start(T0);
     const id = a.player.id;
-    expect(r.act(id, line[0], 30, T0 + 3050)).toMatchObject({ ok: true, tick: 30 });
-    // A tick earlier than the factory's own time lands at the clock instead.
-    expect(r.act(id, line[1], 10, T0 + 4000).tick).toBe(40);
+    expect(r.act(id, line[0], 31, T0 + 3050)).toMatchObject({ ok: true, tick: 30 });
+    expect(r.act(id, line[1], 39, T0 + 4000).tick).toBe(40);
     // A tick far in the future is not trusted either.
     expect(r.act(id, line[2], 9999, T0 + 5000).tick).toBe(50);
+  });
+
+  it('gives both factories the same sales cutoff for live, paused and final standings', () => {
+    const r = new RoomCore(meta({ scoring: 'throughput' }));
+    const ids = ['Ann', 'Ben'].map(name => {
+      const joined = r.join(name, T0);
+      if (!joined.ok) throw new Error(joined.error);
+      return joined.player.id;
+    });
+    r.start(T0);
+    for (const id of ids) for (const action of line) expect(r.act(id, action, 0, T0).ok).toBe(true);
+    const buffer: Action = { type: 'setBufferCap', x: 3, y: 2, cap: 4 };
+    expect(r.act(ids[0], buffer, 88, T0 + 8800).ok).toBe(true);
+    r.advanceAll(T0 + 8800);
+    expect([...r.states.values()].map(s => s.tick)).toEqual([88, 88]);
+    expect(r.leaderboard().map(row => row.rank)).toEqual([1, 1]);
+
+    // The second sale is due at tick 90, just beyond this cutoff.
+    for (const [index, id] of ids.entries()) {
+      expect(r.act(id, buffer, 90 - index, T0 + 8900).tick).toBe(89);
+    }
+    expect(r.setPaused(true, T0 + 8900)).toBeNull();
+    r.end(T0 + 12_000);
+    for (const row of r.leaderboard()) {
+      expect(row).toMatchObject({ rank: 1, manufacturedSold: 1 });
+      expect(r.states.get(row.id)!.tick).toBe(89);
+    }
   });
 
   it('ranks players by net worth and gives a late joiner an empty factory at the current time', () => {

@@ -13,7 +13,10 @@ function context() {
   return {
     getWebSockets: () => [],
     storage: {
-      kv: { put: (key, value) => values.set(key, structuredClone(value)) },
+      kv: {
+        get: key => structuredClone(values.get(key)),
+        put: (key, value) => values.set(key, structuredClone(value)),
+      },
       transactionSync(write) {
         const before = new Map(values);
         try { write(); } catch (err) { values = before; throw err; }
@@ -37,6 +40,130 @@ async function join(room, name, team) {
   expect(res.status).toBe(200);
   return (await res.json()).playerId;
 }
+
+describe('authoritative competition clock', () => {
+  const start = 1_000_000;
+  const host = { deserializeAttachment: () => ({ role: 'host' }) };
+  const socket = id => ({ deserializeAttachment: () => ({ role: 'player', id }), send: vi.fn() });
+
+  it('rejects ordinary admissions once the clock expires, even before the alarm or during body parsing', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(start);
+      const ctx = context();
+      const room = new Room(ctx);
+      await room.init('ABC234', 'Class', 600);
+      await join(room, 'Early');
+      await room.webSocketMessage(host, '{"t":"start"}');
+      vi.setSystemTime(start + 599_999);
+      const req = new Request('https://room.test/join', { method: 'POST' });
+      vi.spyOn(req, 'json').mockImplementation(async () => {
+        vi.setSystemTime(start + 600_000);
+        return { name: 'Late' };
+      });
+      expect((await room.fetch(req)).status).toBe(400);
+      vi.setSystemTime(start + 600_001);
+      expect((await room.fetch(new Request(req.url, { method: 'POST', body: '{"name":"Late"}' }))).status).toBe(400);
+      await room.alarm();
+      expect((await ctx.storage.get('players')).map(p => p.name)).toEqual(['Early']);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('advances every row together on a reconnect broadcast and the next alarm', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(start);
+      const ctx = context();
+      const room = new Room(ctx);
+      await room.init('ABC234', 'Class', 600, { scoring: 'throughput', expansion: false, defectRate: 0 });
+      const students = [socket(await join(room, 'Amy')), socket(await join(room, 'Bo'))];
+      ctx.getWebSockets = role => role === 'player' ? students : [];
+      await room.webSocketMessage(host, '{"t":"start"}');
+      for (const student of students) {
+        for (const [i, machine] of ['extractor', 'melter', 'roller', 'sales_dock'].entries()) {
+          await room.webSocketMessage(student, JSON.stringify({
+            t: 'act', seq: i, tick: 0, action: { type: 'place', machine, x: 1 + i * 2, y: 2, dir: 0 },
+          }));
+        }
+      }
+      vi.setSystemTime(start + 6000);
+      await room.webSocketMessage(students[0], '{"t":"sync"}');
+      // WebSocket attachment triggers this broadcast after sending the new player's snapshot.
+      room.broadcastBoard();
+      const board = () => JSON.parse(students[0].send.mock.lastCall[0]).rows;
+      expect(board().map(row => [row.rank, row.score])).toEqual([[1, 10], [1, 10]]);
+      vi.setSystemTime(start + 10_000);
+      await room.webSocketMessage(students[0], JSON.stringify({
+        t: 'act', seq: 5, tick: 100, action: { type: 'setBufferCap', x: 3, y: 2, cap: 4 },
+      }));
+      await room.alarm();
+      expect(board().map(row => [row.rank, row.score])).toEqual([[1, 12], [1, 12]]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('aligns an in-flight campaign sample to the latest official action within a heat', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(start);
+      const room = new Room(context());
+      const code = 'CABCDEF';
+      await room.campaignInit('ABC234', code, 'Class', 600, { scoring: 'throughput', expansion: false, defectRate: 0 }, 7);
+      const players = [];
+      for (const name of ['Amy', 'Bo']) players.push(socket((await room.campaignJoin(code, name, name, null)).playerId));
+      await room.campaignClock(code, start, 0);
+      for (const player of players) {
+        for (const [i, machine] of ['extractor', 'melter', 'roller', 'sales_dock'].entries()) {
+          await room.webSocketMessage(player, JSON.stringify({
+            t: 'act', seq: i, tick: 0, action: { type: 'place', machine, x: 1 + i * 2, y: 2, dir: 0 },
+          }));
+        }
+      }
+      vi.setSystemTime(start + 9001);
+      await room.webSocketMessage(players[0], JSON.stringify({
+        t: 'act', seq: 5, tick: 999, action: { type: 'setBufferCap', x: 3, y: 2, cap: 4 },
+      }));
+      const board = await room.campaignBoard(code, start + 8990);
+      expect(board.map(r => [r.costs.elapsedTicks, r.manufacturedSold, r.rank])).toEqual([[90, 2, 1], [90, 2, 1]]);
+      const ahead = await room.campaignBoard(code, start + 99_000);
+      expect(ahead.map(r => r.costs.elapsedTicks)).toEqual([90, 90]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('holds a heat at its local deadline while a delayed campaign pause is in flight', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(start);
+      const ctx = context();
+      const room = new Room(ctx);
+      const code = 'CABCDEF';
+      await room.campaignInit('ABC234', code, 'Class', 600, { expansion: false }, 123);
+      const { playerId } = await room.campaignJoin(code, 'ticket', 'Sam', null);
+      const student = socket(playerId);
+      const action = JSON.stringify({ t: 'act', seq: 1, tick: 5999,
+        action: { type: 'place', machine: 'extractor', x: 1, y: 2, dir: 0 } });
+      await room.campaignClock(code, start, 0);
+      const pausedAt = start + 599_900;
+      vi.setSystemTime(pausedAt + 155);
+      await room.alarm();
+      await room.webSocketMessage(student, action);
+      expect(JSON.parse(student.send.mock.lastCall[0])).toMatchObject({ t: 'ack', ok: false });
+      expect((await ctx.storage.get('meta')).status).toBe('running');
+      await room.campaignClock(code, start, 0, pausedAt, 1);
+      expect(JSON.parse(await ctx.storage.get('s:' + playerId)).tick).toBe(5999);
+      vi.setSystemTime(start + 660_000);
+      const shifted = start + Date.now() - pausedAt;
+      const restored = new Room(ctx);
+      await restored.campaignClock(code, shifted, 0, undefined, 2);
+      await restored.webSocketMessage(student, action);
+      expect(JSON.parse(student.send.mock.lastCall[0])).toMatchObject({ t: 'ack', ok: true, tick: 5999 });
+      vi.setSystemTime(shifted + 600_000);
+      const finish = await restored.campaignFreeze(code, Date.now());
+      await restored.campaignClock(code, shifted, finish, undefined, 2);
+      expect((await ctx.storage.get('meta')).status).toBe('ended');
+      expect(JSON.parse(await ctx.storage.get('s:' + playerId)).tick).toBe(6000);
+    } finally { vi.useRealTimers(); }
+  });
+});
 
 describe('instructor pause', () => {
   it('keeps a stopped factory unchanged through reload and restores the exact remaining time', async () => {
@@ -123,7 +250,101 @@ describe('room roster after reload', () => {
   });
 });
 
+describe('ordinary competition action checkpoints', () => {
+  it.each([false, true])('restores every acknowledged change before the first alarm (team=%s)', async team => {
+    vi.useFakeTimers();
+    try {
+      const ctx = context();
+      const room = new Room(ctx);
+      await room.init('TEAM23', 'Class', 600, { expansion: false, teamSize: team ? 2 : 1, teamCount: team ? 2 : 0 });
+      const group = team ? (await ctx.storage.get('teams'))[0] : undefined;
+      const id = await join(room, 'Jo', group?.code);
+      const partner = team ? await join(room, 'Sam', group.code) : id;
+      const key = 's:' + (group?.id ?? id);
+      await room.webSocketMessage({ deserializeAttachment: () => ({ role: 'host' }) }, '{"t":"start"}');
+      const messages = [];
+      const socket = member => ({
+        deserializeAttachment: () => ({ role: 'player', id: member }),
+        send(raw) {
+          const msg = JSON.parse(raw);
+          if (msg.t === 'ack') msg.savedCount = Object.keys(JSON.parse(ctx.storage.kv.get(key)).entities).length;
+          messages.push(msg);
+        },
+      });
+      const place = (member, x, tick = 0) => room.webSocketMessage(socket(member), JSON.stringify({
+        t: 'act', seq: x, tick, action: { type: 'place', machine: 'conveyor', x, y: 2, dir: 0 },
+      }));
+      // Simulate a quick belt drag from either member of a shared factory.
+      for (const x of [3, 4, 5]) {
+        await place(x % 2 ? id : partner, x);
+        expect(messages.at(-1)).toMatchObject({ t: 'ack', seq: x, ok: true, savedCount: x - 2 });
+      }
+      const saved = JSON.parse(ctx.storage.kv.get(key));
+      vi.advanceTimersByTime(400);
+      const failed = vi.spyOn(ctx.storage.kv, 'put').mockImplementationOnce(() => { throw new Error('interrupted'); });
+      await place(id, 6, 4);
+      failed.mockRestore();
+      expect(messages.at(-1)).toMatchObject({ t: 'ack', seq: 6, ok: false, savedCount: 3 });
+      vi.advanceTimersByTime(100);
+      for (const current of [room, new Room(ctx)]) {
+        await current.webSocketMessage(socket(partner), '{"t":"sync"}');
+        expect(messages.at(-1).t).toBe('snapshot');
+        const snapshot = JSON.parse(messages.at(-1).state);
+        expect(snapshot.tick).toBeGreaterThanOrEqual(4);
+        expect(snapshot.cash).toEqual(saved.cash);
+        expect(snapshot.replay).toEqual(saved.replay);
+        expect(Object.values(snapshot.entities).map(e => e.x)).toEqual([3, 4, 5]);
+      }
+      await place(partner, 6, 5);
+      expect(messages.at(-1)).toMatchObject({ t: 'ack', seq: 6, ok: true, savedCount: 4 });
+    } finally { vi.useRealTimers(); }
+  });
+});
+
 describe('delivery mission after room hibernation', () => {
+  it('keeps the mission finish layout private through a teardown and reload', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const start = 1_000_000;
+      vi.setSystemTime(start);
+      const ctx = context();
+      const room = new Room(ctx);
+      const code = 'CABCDEF';
+      await room.campaignInit('ABC234', code, 'Class', 600, {
+        expansion: false, defectRate: 0, mission: { item: 'steel_sheet', quantity: 1, manufacturedOnly: true },
+      }, 7);
+      const { playerId } = await room.campaignJoin(code, 'ticket', 'Sam', null);
+      const messages = [];
+      const player = { deserializeAttachment: () => ({ role: 'player', id: playerId }),
+        send: raw => messages.push(JSON.parse(raw)) };
+      const act = async action => {
+        await room.webSocketMessage(player, JSON.stringify({ t: 'act', seq: messages.length, tick: 0, action }));
+        expect(messages.at(-1)).toMatchObject({ t: 'ack', ok: true });
+      };
+      await room.campaignClock(code, start, 0);
+      for (const [i, machine] of ['extractor', 'melter', 'roller', 'sales_dock'].entries()) {
+        await act({ type: 'place', machine, x: 1 + 2 * i, y: 2, dir: 0 });
+      }
+      vi.setSystemTime(start + 30_000);
+      await act({ type: 'upgrade', x: 1, y: 2 });
+      vi.setSystemTime(start + 90_000);
+      await act({ type: 'sell', x: 1, y: 2, w: 8, h: 2 });
+      const restored = new Room(ctx);
+      await restored.webSocketMessage(player, '{"t":"sync"}');
+      expect(JSON.parse(messages.at(-1).state)).not.toHaveProperty('deliveredPlan');
+      expect(JSON.parse(messages.at(-1).state)).not.toHaveProperty('heldPlan');
+      const [live] = await restored.campaignBoard(code);
+      expect(live).not.toHaveProperty('productiveLayout');
+      expect(live).not.toHaveProperty('winnerLayout');
+      const end = await restored.campaignFreeze(code, Date.now());
+      await restored.campaignClock(code, start, end);
+      const [final] = await new Room(ctx).campaignBoard(code);
+      expect(final.winnerLayout.stations).toEqual([]);
+      expect(final.productiveLayout.stations).toHaveLength(4);
+      expect(final.productiveLayout.stations[0]).toMatchObject({ type: 'extractor', level: 1 });
+    } finally { vi.useRealTimers(); }
+  });
+
   it('keeps one elapsed finish time for a shared factory across reconnects and the final CSV', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
@@ -207,6 +428,47 @@ describe('host mission setup', () => {
   });
 });
 
+
+describe('common-product challenges', () => {
+  const challenge = { item: 'steel_sheet', quantity: 20, minQuality: 95 };
+  const settings = { challenge, scoring: 'balanced', maxTier: 1, scenario: { capitalBudget: 600 } };
+  it.each(['rooms', 'campaigns'])('validates targets and capital before allocating %s', async route => {
+    const init = vi.fn(async () => ({ code: 'test', hostKey: 'test-key' }));
+    const ns = { idFromName: code => code, get: vi.fn(() => ({ init })) };
+    const create = changes => worker.fetch(new Request('https://room.test/api/' + route, {
+      method: 'POST', body: JSON.stringify({ durationMin: 10, ...settings, ...changes }),
+    }), { ROOM: ns, CAMPAIGN: ns });
+    for (const invalid of [
+      ...['wip', 'lead', 'investment', 'balanced'].map(scoring => ({ scoring, challenge: undefined })),
+      { challenge: null }, { scoring: 'profit' }, { scoring: 'worth' },
+      { mission: { item: 'steel_sheet', quantity: 10 } },
+      { scoring: 'roi', challenge: { ...challenge, quantity: 9 } },
+      ...[{ item: 'steel_scrap' }, { item: 'copper_wire' }, { item: 'constructor' }, { quantity: -1 },
+        { quantity: 1.1 }, { minQuality: -1 }, { minQuality: '90' }, { minQuality: 100.1 }, { minQuality: 2.5 },
+        { minQuality: undefined }, { other: 2 }].map(o => ({ challenge: { ...challenge, ...o } })),
+      ...[0, 1.2, '100', 1_000_000_001].map(capitalBudget => ({ scenario: { capitalBudget } })),
+    ]) expect((await create(invalid)).status, JSON.stringify(invalid)).toBe(400);
+    expect(ns.get).not.toHaveBeenCalled();
+    for (const scoring of ['wip','lead','investment','balanced','quality','efficiency','throughput','roi','operating']) {
+      expect((await create({ scoring })).status).toBe(200);
+      expect(init.mock.calls.at(-1)[3]).toMatchObject({ ...settings, scoring });
+    }
+  });
+
+  it('preserves the public brief and the enforced limit across a worker restart', async () => {
+    const ctx = context();
+    const room = new Room(ctx);
+    await room.init('ABC234', 'Challenge', 600, settings);
+    const player = await join(room, 'Student');
+    const fresh = new Room(ctx);
+    const preview = await fresh.fetch(new Request('https://room.test/info'));
+    const brief = await preview.json();
+    expect(brief).toMatchObject(settings);
+    expect(brief).not.toHaveProperty('hostKey');
+    await fresh.webSocketMessage({ deserializeAttachment: () => ({ role: 'host' }) }, JSON.stringify({ t: 'start' }));
+    expect(JSON.parse(await ctx.storage.get('s:' + player)).rules.capitalBudget).toBe(600);
+  });
+});
 
 describe('host scenario setup', () => {
   it.each(['rooms', 'campaigns'])('rejects invalid settings before allocation and forwards valid overrides for %s', async route => {

@@ -111,3 +111,49 @@ describe('extractor release limit', () => {
     expect(set(601)).toBe(false);
   });
 });
+
+describe('recent utilisation', () => {
+  function openLine() {
+    const s = createGame(MAP);
+    for (const [machine, x] of [['extractor', 1], ['sales_dock', 3]] as const) {
+      expect(applyAction(s, data, { type: 'place', machine, x, y: 1, dir: 0 }).ok).toBe(true);
+    }
+    return s;
+  }
+
+  it('uses only measured ticks and waits for a 30-second sample before flagging a busy machine', () => {
+    const s = openLine();
+    const e = getEntity(s, 1, 1)!;
+    for (const tick of [1, 100, 299]) {
+      stepMany(s, data, tick - s.tick);
+      expect(e.util).toBe(1);
+      expect(kpis(s, data).bottleneckId).toBeNull();
+    }
+    stepMany(s, data, 1);
+    expect(kpis(s, data).bottleneckId).toBe(e.id);
+    const restored = deserialize(serialize(s));
+    for (const state of [s, restored]) {
+      applyAction(state, data, { type: 'setPower', x: 1, y: 1, on: false });
+      stepMany(state, data, 300);
+      const decay = (1 - 1 / 300) ** 300;
+      expect(getEntity(state, 1, 1)!.util).toBeCloseTo(decay / (1 + decay), 10);
+    }
+    expect(serialize(restored)).toBe(serialize(s));
+  });
+
+  it('corrects startup bias once when loading a legacy average and handles unknown observation times', () => {
+    const s = openLine();
+    stepMany(s, data, 100);
+    const e = getEntity(s, 1, 1)!;
+    delete e.utilWeight;
+    e.util = 1 - (1 - 1 / 300) ** 100;
+    const restored = deserialize(serialize(s));
+    expect(getEntity(restored, 1, 1)!.util).toBeCloseTo(1, 10);
+    expect(deserialize(serialize(restored))).toEqual(restored);
+    delete e.times;
+    const old = deserialize(serialize(s));
+    stepMany(old, data, 1);
+    expect(getEntity(old, 1, 1)!.util).toBe(1);
+    expect(kpis(old, data).bottleneckId).toBeNull();
+  });
+});

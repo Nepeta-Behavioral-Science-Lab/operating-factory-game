@@ -8,7 +8,7 @@ Factory Ops is a browser game for teaching operations management. Students lay o
 | --- | --- | --- |
 | Practice path | Work through seven guided challenges, from finding a bottleneck to shipping defect-free goods. Instructors can preview all levels by adding `?all` to the game URL. | Browser |
 | Free play | Build a factory at your own pace. Progress is saved in the browser. Use **Export save** to move a factory to another device. | Browser |
-| Competition | Host a timed room for individuals or teams. Rank factories by net worth, profit, throughput, quality, inventory efficiency or delivery performance. Share a join code or QR code and export the results as CSV. Large-event campaigns combine standings across rooms. | Cloudflare Worker and Durable Objects |
+| Competition | Host a timed room for individuals or teams. Choose a financial, delivery, inventory, quality or efficiency goal and optionally set a shared capital limit. Share a join code or QR code and export the results as CSV. Large-event campaigns combine standings across rooms. | Cloudflare Worker and Durable Objects |
 
 The main menu opens separate screens for joining, hosting, and practice. On the host dashboard, **Cancel competition** closes the old join code and discards the standings. Cancelling removes the QR code and room number from the dashboard. The menu enables **Open dashboard** only for a saved competition that still exists and has not been cancelled. After Start, the host must type the full competition code. **Edit settings and create replacement** copies the settings into a new setup with a new join code.
 
@@ -18,20 +18,32 @@ For lesson planning, the [production capacity table](docs/120226-v03-production-
 
 ## Classroom tools in this checkout
 
-For a layout challenge, start with **Standard**. Students can inspect machine states, utilisation, queues and their own trends. They must decide what to change. **Examination** also removes historical charts and computed utilisation, leaving observed times. **Guided** adds station navigation, heatmaps, a Little’s Law check, capacity and unit-cost planning, upgrade previews and comparisons. The full analysis opens for debriefing after a competition. Instructors can pause all factories, review the final winning layout and export results.
+For a layout challenge, start with **Standard**. Students can inspect machine states, utilisation, queues and their own trends. They must decide what to change. **Examination** also removes historical charts and computed utilisation, leaving observed times. **Guided** adds station navigation, heatmaps, a Little’s Law check, capacity and unit-cost planning, upgrade previews and comparisons. The full analysis opens for debriefing after a competition. CSV retains the legacy `profit` column for cash change and reports `operating_profit` separately. Instructors can pause all factories, review the winning layout at the last qualifying shipment (at the finish for a delivery race), compare it with the closing layout and export results.
 
-In **Custom scenario**, set the budget, demand, machine prices, reliability and a common seed. A manufacturing-only mission counts a unit when it is sold after its last processing step in that factory. Inspecting a purchased product does not make it locally produced. Quality and inventory efficiency require ten good sales of locally finished products. The host setup shows each ranking rule.
+In **Custom scenario**, set starting cash, a separate capital budget, demand, machine prices, reliability and a common seed. New equipment, upgrades, Six Sigma and land consume capital. Selling equipment refunds cash without restoring that budget. Undoing the sale restores equipment without charging capital twice.
 
-**Advanced operations** is optional in free play and competition. Open **Operations** to choose how to fill orders, hold finished goods, limit releases with Kanban and CONWIP, select suppliers, assign operators and schedule preventive maintenance. Orders and full-price demand change every game minute. Inventory and lead time run from release or receipt to sale. Supplier transit reserves release capacity. Wages and electricity are included in running cost.
+For a fair layout comparison, give everyone the same product, tiers and prices. Choose a minimum good quantity and acceptance percentage. Only final processing in the factory earns manufacturing credit. Inspection alone earns none. Acceptance is good sales divided by all shipped units of that locally made product, including returns. Other products still use inventory and affect operating profit. Unqualified factories have no rank. Without a common product, quality and inventory efficiency require ten good manufactured sales.
+
+| Objective | How the round is graded |
+| --- | --- |
+| Delivery mission | Earliest completion tick wins. Choose manufacturing only to exclude resale. |
+| Cash change or operating profit | Cash change includes construction and resale. Operating profit deducts materials, purchases, running costs, holding and returns from revenue. |
+| Return on investment | Operating profit in cents divided by gross capital spent in dollars gives the percentage for this round. Requires positive spending and at least ten eligible good sales. |
+| Inventory, lead time or investment | Minimize the whole factory’s mean on-site inventory, the mean time from oldest input to eligible good sale, or gross capital spending. Each requires a product target. |
+| Inventory efficiency per $100 | Maximize eligible good sales per minute divided by round mean inventory, multiplied by 100 divided by gross capital spent. Requires a product target and positive spending. |
+
+A five-minute Tier 1 example uses a $400 capital limit, no expansion or defects, and a target of 40 steel sheets at 100% acceptance. Compare a direct extractor → melter → roller → sales dock line at full speed with one releasing 40 scrap/min. Run a delivery race first and an inventory efficiency challenge second. Ask students why the winning strategy changes. Use a one-to-one route for the guided Little’s Law exercise. The sheet line combines two scrap into one billet.
+
+**Advanced operations** is optional in free play and competition. Open **Operations** to choose how to fill orders, hold finished goods, limit releases with Kanban and CONWIP, select suppliers, assign operators and schedule preventive maintenance. Orders and full-price demand change every game minute. Inventory and lead time run from release or receipt to sale. Each raw release or supplier order uses one CONWIP card until its last descendant leaves production. Splitting a batch shares a card and assembly retains the input cards. Physical inventory is measured separately. Wages and electricity are included in running cost.
 
 Free play offers three local save slots. Existing saves open in slot 1. To reuse a layout, press **B**, drag across machines, click the destination and confirm the purchase. Copies start empty at level 1. Practice and free play also accept custom speeds from 0.25× to 16×. Press Space to pause or resume.
 
 ## Run a release locally
 
-Install Git and Node.js 22.12 or later with npm. From a terminal, download the v0.1.6 preview and install its pinned dependencies.
+Install Git and Node.js 22.12 or later with npm. From a terminal, download the v0.1.7 preview and install its pinned dependencies.
 
 ```sh
-git clone --branch v0.1.6 https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game.git
+git clone --branch v0.1.7 https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game.git
 cd operating-factory-game
 npm ci
 ```
