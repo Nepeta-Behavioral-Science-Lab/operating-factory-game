@@ -49,3 +49,24 @@ for (const lang of ['en', 'zh'] as const) {
     expect(errors).toEqual([]);
   });
 }
+
+for (const lang of ['en','zh'] as const) {
+  test('batch scheduling validates physical capacity and switches back to steady release in '+lang, async ({page}) => {
+    const board=await open(page,lang);
+    await board.at(2,11);
+    await page.locator('#inspect-settings summary').click();
+    const form=page.locator('form[data-batch]');
+    await form.locator('[name=size]').fill('7');
+    await form.locator('[name=intervalSec]').fill('3');
+    await form.locator('button.primary').click();
+    await expect(form.locator('.form-error')).toContainText(lang==='en'?'exceeds capacity':'超過');
+    await form.locator('[name=size]').fill('2');
+    await form.locator('button.primary').click();
+    await expect(form.locator('.batch-active')).toContainText(lang==='en'?'2 every 3':'每 3 秒 2 件');
+    await expect(page.locator('#rate-range')).toHaveCount(0);
+    await page.clock.runFor(3500);
+    await form.locator('button[value=clear]').click();
+    await expect(page.locator('#rate-range')).toBeVisible();
+    await expect(form.locator('.batch-active')).toHaveCount(0);
+  });
+}

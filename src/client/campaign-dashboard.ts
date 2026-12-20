@@ -1,4 +1,5 @@
 import type { BoardRow, RoomInfo } from '../shared/protocol';
+import { mountDebrief } from './competition-debrief';
 import { errorText, t } from './i18n';
 import { api, forgetHost, qrSvg, type HostSeat } from './net';
 
@@ -91,6 +92,10 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
       ...(row.teamNo === undefined ? [] : [`T${row.teamNo}`, display.teamName(row.teamNo)])]));
     list.innerHTML = query && !filtered.length ? `<p class="muted">${t('noMatches')}</p>`
       : display.boardTable(filtered, undefined, true, room);
+    if (board.final && room.status === 'ended' && filtered.length) {
+      list.insertAdjacentHTML('afterbegin', '<div data-debrief></div>');
+      mountDebrief(list, room, filtered);
+    }
   }
 
   function renderAttendance({ room, enrollments }: HostBoard) {

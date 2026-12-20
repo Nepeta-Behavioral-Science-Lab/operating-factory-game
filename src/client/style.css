@@ -704,3 +704,16 @@ button.ms-chip { font: inherit; font-size: 12px; color: var(--text); cursor: poi
   .menu-masthead { margin-inline: -14px; }
   .mode-grid, .comp-grid form[data-form=join] { grid-template-columns: 1fr; }
 }
+
+#prep-timer { color: var(--signal); font-variant-numeric: tabular-nums; }
+.host-timer { font-size: clamp(26px, 5vw, 56px); overflow-wrap: anywhere; }
+.prep-note { border-left: 3px solid var(--signal); padding: 6px 10px; font-weight: 600; }
+
+.batch-form { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.batch-inputs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
+.batch-inputs label { color: var(--muted); font-size: 12px; }
+.batch-inputs input { display: block; width: 100%; margin-top: 4px; min-width: 0; }
+.batch-active { font-weight: 600; color: var(--good); }
+.batch-form .form-error:empty { display: none; }
+.target-gap { margin-top: 6px; font-size: 12px; }
+.target-gap progress { display: block; width: 100%; height: 8px; accent-color: var(--accent); margin-bottom: 4px; }

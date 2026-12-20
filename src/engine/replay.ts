@@ -16,6 +16,7 @@ function detail(a: Action): string {
     case 'buyZone': return a.zone;
     case 'setRecipe': return a.recipe;
     case 'setPurchase': return a.item ?? '';
+    case 'setBatch': return a.size ? a.size + '/' + a.intervalSec : '';
     case 'setRate': return String(a.perMin ?? '∞');
     case 'setBufferCap': case 'setConwip': return String(a.cap ?? '');
     case 'setSupply': return String(a.cards ?? '∞') + (a.express ? '+' : '');

@@ -41,7 +41,7 @@ function activeHeats(meta: CampaignMeta) {
 function info(m: CampaignMeta): RoomInfo {
   const s = m.settings;
   return {
-    code: m.code, title: m.title, durationSec: m.durationSec, mission: s.mission, scoring: s.scoring, challenge: s.challenge,
+    code: m.code, title: m.title, durationSec: m.durationSec, preparationSec: s.preparationSec, mission: s.mission, scoring: s.scoring, challenge: s.challenge,
     mapId: Object.keys(MAPS)[0], status: m.cancelledAt ? 'cancelled' : m.published ? 'ended' : m.startedAt ? 'running' : 'lobby',
     pausedAt: m.cancelledAt || m.published ? undefined : m.pausedAt,
     startedAt: m.startedAt, endedAt: m.cancelledAt ?? m.endedAt, playerCount: m.admitted, capacity: m.capacity,
@@ -273,12 +273,15 @@ export class Campaign extends DurableObject<Env> {
       }
       const code = await this.ensureHeat(i);
       await this.syncClock(i, code, m);
-      const rows = await this.room(code).campaignBoard(m.code, asOf);
+      // Worker RPC maps tuples to plain arrays in its TypeScript result type.
+      // The heat sends the exact serializable BoardRow tuples from RoomCore.
+      const rows = await this.room(code).campaignBoard(m.code, asOf) as BoardRow[];
       return rows.map(row => {
         // Publish layouts only once every room has received its official cutoff.
         if (!m.endedAt) {
           delete row.winnerLayout;
           delete row.productiveLayout;
+          delete row.debrief;
         }
         if (row.teamNo === undefined) return { ...row, id: `${code}:${row.id}` };
         const teamNo = i * FACTORIES_PER_ROOM + row.teamNo;
@@ -295,6 +298,9 @@ export class Campaign extends DurableObject<Env> {
       if (!m.startedAt || m.endedAt) break;
       const ticks = chunks.flatMap(rows => rows.map(row => row.costs?.elapsedTicks ?? 0));
       const newest = Math.max(0, ...ticks);
+      // During planning, tick 0 is a valid sample even though the scheduled
+      // production start is in the future. Do not advance an earlier pause.
+      if (newest === 0) break;
       const sample = m.startedAt + newest * TICK_MS;
       if (sample > Date.now() || sample > m.startedAt + m.durationSec * 1000) {
         throw new ApiError('Standings are still synchronizing.', 503);
@@ -425,7 +431,7 @@ export class Campaign extends DurableObject<Env> {
       if (path === 'start' && req.method === 'POST') {
         if (!m.startedAt) {
           if (!m.admitted) throw new ApiError('Enroll at least one player before starting.', 409);
-          m.startedAt = Date.now();
+          m.startedAt = Date.now() + (m.settings.preparationSec ?? 0) * 1000;
           m.standingsScheduled = true;
           this.kv.put('meta', m);
         }
@@ -488,7 +494,7 @@ export class Campaign extends DurableObject<Env> {
     // Schedule recovery before any inter-room RPC. This also retries a disconnected host's partial command.
     const deadline = m.startedAt + m.durationSec * 1000;
     const now = Date.now();
-    const next = now + REFRESH_MS - (now - m.startedAt) % REFRESH_MS;
+    const next = m.startedAt + (Math.floor((now - m.startedAt) / REFRESH_MS) + 1) * REFRESH_MS;
     await this.ctx.storage.setAlarm(m.pausedAt !== undefined || now >= deadline || m.closingAt ? now + REFRESH_MS : Math.min(next, deadline));
     await this.pushStandings(await this.board());
   }

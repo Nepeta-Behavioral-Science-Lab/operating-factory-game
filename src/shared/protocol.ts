@@ -12,7 +12,7 @@ export function cancellationError(code: string, started: boolean, confirmation: 
   return confirmation === true ? null : 'Confirm cancellation of this competition.';
 }
 
-export const SCORING_MODES = ['worth', 'profit', 'throughput', 'quality', 'efficiency', 'operating', 'roi', 'wip', 'lead', 'investment', 'balanced'] as const;
+export const SCORING_MODES = ['worth', 'profit', 'throughput', 'quality', 'efficiency', 'weighted', 'operating', 'roi', 'wip', 'lead', 'investment', 'balanced'] as const;
 export type Scoring = typeof SCORING_MODES[number];
 export const MIN_GOOD_SALES = 10;
 
@@ -23,7 +23,7 @@ export interface Challenge {
   minQuality: number;
 }
 
-export const requiresChallenge = (mode: string) => ['wip', 'lead', 'investment', 'balanced'].includes(mode);
+export const requiresChallenge = (mode: string) => ['wip', 'lead', 'investment', 'balanced', 'weighted'].includes(mode);
 export const allowsChallenge = (mode: string) =>
   requiresChallenge(mode) || ['throughput', 'quality', 'efficiency', 'operating', 'roi'].includes(mode);
 
@@ -136,8 +136,9 @@ export interface RoomInfo {
   status: RoomStatus;
   mapId: string;
   durationSec: number;
-  /** Server time (ms) when the competition started, or 0. */
-  /** Effective start, shifted forward by the length of each completed pause. */
+  /** Optional planning time before production. Older rooms start immediately. */
+  preparationSec?: number;
+  /** Server production start in ms, shifted forward by completed pauses. Future during preparation. */
   startedAt: number;
   pausedAt?: number;
   endedAt: number;
@@ -184,6 +185,15 @@ export interface TeamInfo {
 }
 
 export interface BoardRow {
+  /** Instructor and student review only after production has ended.
+   * Samples hold cumulative totals, including any final partial interval. */
+  debrief?: {
+    samples: [tick: number, inventoryTicks: number, deliveries: number][];
+    settings: [type: string, x: number, y: number, level: number, rate: number | null,
+      size: number | null, intervalSec: number | null, buffer: number | null, off: boolean][];
+    events: import('../engine/replay').Decision[];
+    partial?: boolean;
+  };
   /** Most recent layout that shipped qualifying goods, for the final debrief. */
   productiveLayout?: BoardRow['winnerLayout'] & { fromStock?: true };
   /** Accepted share of the challenge product, as a percentage. */
@@ -251,7 +261,7 @@ export type ServerMsg =
   | { t: 'error'; message: string };
 
 export type ClientMsg =
-  | { t: 'act'; seq: number; tick: number; action: Action }
+  | { t: 'act'; seq: number; tick: number; action: Action; preparing?: boolean }
   | { t: 'sync' }
   /** Host: start. Without force the server refuses while a team is neither full nor complete. */
   | { t: 'start'; force?: boolean }
@@ -276,6 +286,7 @@ export interface CreateRoomRequest {
   mission?: DeliveryMission;
   title: string;
   durationMin: number;
+  preparationSec?: number;
   /** Players per team, 1 to MAX_TEAM_SIZE; 1 is a solo competition. Default 1. */
   teamSize?: number;
   /** Number of teams when teamSize > 1, 2 to MAX_TEAMS. */
@@ -330,6 +341,7 @@ export const MAX_TEAMS = 100;
 export const TEAM_CODE_LENGTH = 4;
 export const MIN_DURATION_MIN = 3;
 export const MAX_DURATION_MIN = 180;
+export const MAX_PREPARATION_MIN = 30;
 /** Milliseconds per simulation tick (the engine runs at 10 ticks per second). */
 export const TICK_MS = 100;
 

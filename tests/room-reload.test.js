@@ -46,6 +46,85 @@ describe('authoritative competition clock', () => {
   const host = { deserializeAttachment: () => ({ role: 'host' }) };
   const socket = id => ({ deserializeAttachment: () => ({ role: 'player', id }), send: vi.fn() });
 
+  it.each(['rooms', 'campaigns'])('validates whole-minute preparation before allocating %s', async route => {
+    const init = vi.fn(async () => ({ code: 'test' }));
+    const ns = { idFromName: name => name, get: () => ({ init }) };
+    const create = preparationSec => worker.fetch(new Request('https://room.test/api/' + route, {
+      method: 'POST', body: JSON.stringify({ durationMin: 10, preparationSec }),
+    }), { ROOM: ns, CAMPAIGN: ns });
+    for (const invalid of [null, '60', false, -60, 59, 60.5, 1860]) {
+      expect((await create(invalid)).status).toBe(400);
+    }
+    expect(init).not.toHaveBeenCalled();
+    for (const sec of [undefined, 0, 120, 1800]) {
+      expect((await create(sec)).status).toBe(200);
+      expect(init.mock.lastCall[3].preparationSec).toBe(sec);
+    }
+  });
+
+  it('keeps preparation editable without production, including pause, reload and a stale sale at tick zero', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(start);
+      const ctx = context();
+      const room = new Room(ctx);
+      await room.init('ABC234', 'Class', 600, { preparationSec: 120, expansion: false, scenario: { capitalBudget: 500 } });
+      expect(await (await room.fetch(new Request('https://room.test/info'))).json())
+        .toMatchObject({ durationSec: 600, preparationSec: 120 });
+      const id = await join(room, 'Sam');
+      const student = socket(id);
+      const place = { type: 'place', x: 1, y: 2, dir: 0, machine: 'extractor' };
+      const remove = { type: 'remove', x: 1, y: 2 };
+      const act = (r, action, preparing = true) => r.webSocketMessage(student, JSON.stringify({
+        t: 'act', seq: 1, action, tick: 5999, preparing,
+      }));
+      const saved = () => JSON.parse(ctx.storage.kv.get('s:' + id));
+      await room.webSocketMessage(host, '{"t":"start"}');
+      await act(room, place);
+      vi.setSystemTime(start + 60_500);
+      await room.webSocketMessage(host, '{"t":"pause"}');
+      vi.setSystemTime(start + 360_500);
+      const restored = new Room(ctx);
+      await restored.webSocketMessage(host, '{"t":"resume"}');
+      const production = start + 420_000;
+      expect(ctx.storage.kv.get('meta').startedAt).toBe(production);
+      vi.setSystemTime(production - 1);
+      await restored.alarm();
+      expect(saved()).toMatchObject({ tick: 0, cash: 750, stats: { capitalSpent: 50, materialCost: 0 } });
+      await act(restored, remove);
+      expect(saved()).toMatchObject({ cash: 800, stats: { capitalSpent: 0 } });
+      await act(restored, place);
+      vi.setSystemTime(production);
+      await act(restored, remove);
+      expect(JSON.parse(student.send.mock.calls.at(-2)[0])).toMatchObject({ t: 'ack', ok: false, tick: 0 });
+      expect(JSON.parse(student.send.mock.lastCall[0]).t).toBe('snapshot');
+      expect(Object.keys(saved().entities)).toHaveLength(1);
+      await act(restored, remove, false);
+      expect(Object.keys(saved().entities)).toHaveLength(0);
+      expect(saved().stats.capitalSpent).toBe(50);
+      vi.setSystemTime(production + 600_000);
+      await restored.alarm();
+      expect(saved().tick).toBe(6000);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('applies a campaign preparation period only once and can end before production', async () => {
+    const ctx = context();
+    const room = new Room(ctx);
+    const code = 'CABCDEF';
+    const production = Date.now() + 120_000;
+    await room.campaignInit('ABC234', code, 'Class', 600, { preparationSec: 120 }, 7);
+    await room.campaignJoin(code, 'first', 'Sam', null);
+    await room.campaignClock(code, production, 0);
+    expect(ctx.storage.kv.get('meta').startedAt).toBe(production);
+    const cutoff = Date.now();
+    expect(await room.campaignFreeze(code, cutoff)).toBe(cutoff);
+    await room.campaignClock(code, production, cutoff);
+    expect(ctx.storage.kv.get('meta')).toMatchObject({ status: 'ended', endedAt: cutoff });
+    expect(room.core.clockTick(Date.now())).toBe(0);
+    expect((await room.campaignBoard(code))[0].costs.elapsedTicks).toBe(0);
+  });
+
   it('rejects ordinary admissions once the clock expires, even before the alarm or during body parsing', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
@@ -194,7 +273,10 @@ describe('instructor pause', () => {
       expect(messages.at(-1)).toMatchObject({ t: 'ack', ok: false, error: 'The competition is paused.' });
       await restored.alarm();
       await restored.webSocketMessage(player, '{"t":"sync"}');
-      expect(JSON.parse(messages.at(-1).state)).toEqual(JSON.parse(snapshot));
+      const { roundTrace, ...factory } = JSON.parse(snapshot);
+      expect(roundTrace.samples.length).toBeGreaterThan(1);
+      expect(JSON.parse(messages.at(-1).state)).not.toHaveProperty('roundTrace');
+      expect(JSON.parse(messages.at(-1).state)).toEqual(factory);
       const late = await join(restored, 'Jo');
       expect(JSON.parse(await ctx.storage.get('s:' + late)).tick).toBe(100);
       await restored.webSocketMessage(host, '{"t":"pause"}');
@@ -676,7 +758,9 @@ describe('campaign room checkpoints', () => {
       const final = await new Room(ctx).campaignBoard(code);
       expect(rows.every(row => !row.winnerLayout)).toBe(true);
       expect(final[0].winnerLayout.stations.map(e => e.type)).toEqual(['extractor', 'melter', 'roller', 'sales_dock']);
-      expect(final.map(({ winnerLayout, ...result }) => result)).toEqual(rows);
+      expect(rows.every(row => !row.debrief)).toBe(true);
+      expect(final.every(row => row.debrief?.samples.at(-1)[0] === 900)).toBe(true);
+      expect(final.map(({ winnerLayout, debrief, ...result }) => result)).toEqual(rows);
     } finally {
       vi.useRealTimers();
     }

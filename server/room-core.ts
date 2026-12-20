@@ -5,15 +5,16 @@
 // keyed by the player id. In a team competition the room has a fixed set of teams,
 // each with one shared factory keyed by the team id; every member acts on it.
 //
-// Time model: the room clock starts when the host presses Start. Tick n of every
+// Time model: production starts after optional preparation. Tick n of every
 // player's factory happens at startedAt + n * TICK_MS. A player's factory is only
 // simulated when needed (an action arrives, or the leaderboard is refreshed), so an
 // idle room costs nothing. All players use the same map and random seed.
 
 import {
-  DEFAULT_DATA, STARTER_MAP, applyAction, createGame, kpis, startAtTier, step, withExpansion,
+  DEFAULT_DATA, STARTER_MAP, applyAction, applyPreparationAction, createGame, kpis, startAtTier, step, withExpansion,
   type Action, type ExpansionLayout, type GameState,
 } from '../src/engine';
+import { beginTrace, finalDebrief, ROUND_INTERVALS, sampleRound, type RoundTrace } from './debrief';
 import type { MapDef } from '../src/engine/map';
 import {
   missionDelivered, MIN_GOOD_SALES, requiresChallenge, CODE_ALPHABET, MAX_PLAYERS, TEAM_CODE_LENGTH, TICK_MS, normaliseTeamCode, validName,
@@ -35,6 +36,7 @@ export interface RoomMeta {
   hostKey: string;
   mapId: string;
   durationSec: number;
+  preparationSec?: number;
   mission?: DeliveryMission;
   scoring?: RoomInfo['scoring'];
   challenge?: RoomInfo['challenge'];
@@ -96,6 +98,8 @@ function randomCode(len: number): string {
 
 type ShipmentPlan = { units: number; stations: NonNullable<BoardRow['winnerLayout']>['stations']; fromStock?: true };
 interface CompetitionFactory extends GameState {
+  /** Private sample checkpoint persisted alongside the factory. */
+  roundTrace?: RoundTrace;
   /** Stored alongside the engine state so a reload restores the first finish and its deliveries together. */
   missionFinishTick?: number;
   /** Private checkpoint of the most recent productive layout before an edit. */
@@ -294,7 +298,7 @@ export class RoomCore {
   }
 
   private endTick(): number {
-    return Math.min(this.durationTicks, Math.floor((this.meta.endedAt - this.meta.startedAt) / TICK_MS));
+    return Math.max(0, Math.min(this.durationTicks, Math.floor((this.meta.endedAt - this.meta.startedAt) / TICK_MS)));
   }
 
   info(forHost: boolean, online: Set<string> = new Set()): RoomInfo {
@@ -306,6 +310,7 @@ export class RoomCore {
       status: m.status,
       mapId: m.mapId,
       durationSec: m.durationSec,
+      preparationSec: m.preparationSec,
       assistance: m.assistance ?? 'standard',
       ...(m.mission && { mission: m.mission }),
       ...(m.scoring && { scoring: m.scoring }),
@@ -452,7 +457,7 @@ export class RoomCore {
   private newFactory(id: string, now: number) {
     const map = withExpansion(MAPS[this.meta.mapId], this.layout);
     const scenario = this.meta.scenario;
-    const s = createGame(map, scenario?.seed ?? this.meta.seed, {
+    const s: CompetitionFactory = createGame(map, scenario?.seed ?? this.meta.seed, {
       ...(scenario?.advanced && { advanced: true }),
       openMap: this.meta.expansion !== true,
       defectRate: this.meta.defectRate ?? 0,
@@ -472,6 +477,7 @@ export class RoomCore {
     }
     // A late joiner starts with an empty factory at the current room time.
     s.tick = this.clockTick(now);
+    s.roundTrace = beginTrace(s, this.meta, true);
     this.states.set(id, s);
     this.dirty.add(id);
   }
@@ -482,13 +488,14 @@ export class RoomCore {
    */
   start(now: number, force = false): string | null {
     if (this.meta.status !== 'lobby') return 'The competition has already started.';
+    const productionAt = now + (this.meta.preparationSec ?? 0) * 1000;
     if (this.teamMode) {
       // Teams can close after players join. Even a forced start must seat everyone.
       if (this.players.size > this.capacity) return 'Reopen a team so every player has a seat.';
       if (!force && this.notReady().length) return 'Some teams are not complete yet.';
       this.balance();
       this.meta.status = 'running';
-      this.meta.startedAt = now;
+      this.meta.startedAt = productionAt;
       for (const t of this.teams.values()) {
         const [first] = this.members(t.id);
         if (first) this.newFactory(t.id, Math.max(now, this.players.get(first)!.joinedAt));
@@ -496,7 +503,7 @@ export class RoomCore {
       return null;
     }
     this.meta.status = 'running';
-    this.meta.startedAt = now;
+    this.meta.startedAt = productionAt;
     for (const p of this.players.values()) this.newFactory(p.id, Math.max(now, p.joinedAt));
     return null;
   }
@@ -519,8 +526,11 @@ export class RoomCore {
     const target = Math.min(tick, limit);
     if (s.tick >= target) return;
     const mission = this.meta.mission;
+    const interval = Math.max(1, Math.ceil(this.durationTicks / ROUND_INTERVALS));
+    const trace = s.roundTrace ??= beginTrace(s, this.meta);
     while (s.tick < target) {
       step(s, data);
+      if (s.tick % interval === 0) trace.samples.push(sampleRound(s, this.meta));
       if (mission && s.missionFinishTick === undefined && missionDelivered(s.stats, mission) >= mission.quantity) {
         // step() increments the factory tick after processing deliveries. This is elapsed room time.
         s.missionFinishTick = s.tick;
@@ -537,7 +547,7 @@ export class RoomCore {
   }
 
   /** The client tick describes its prediction. Only server receipt time can advance production. */
-  act(playerId: string, action: Action, _proposedTick: number, now: number): { ok: boolean; error?: string; tick: number; factory?: string } {
+  act(playerId: string, action: Action, _proposedTick: number, now: number, preparing = false): { ok: boolean; error?: string; tick: number; factory?: string } {
     const id = this.factoryOf(playerId) ?? '';
     const s = this.states.get(id);
     if (this.meta.status !== 'running' || !s) return { ok: false, error: 'The competition is not running.', tick: s?.tick ?? 0 };
@@ -545,10 +555,19 @@ export class RoomCore {
     const clock = this.clockTick(now);
     if (clock >= this.durationTicks) return { ok: false, error: 'Time is up.', tick: s.tick };
     this.advance(id, clock);
+    // A delayed planning sale must never become a production sale. Even during
+    // tick zero the deadline is authoritative, regardless of the client's clock.
+    const planning = !!this.meta.preparationSec && now < this.meta.startedAt && s.tick === 0;
+    if (!action || typeof action.type !== 'string') {
+      return { ok: false, error: 'Invalid action.', tick: s.tick };
+    }
+    if (preparing && !planning) {
+      return { ok: false, error: 'Preparation has ended. Check your layout before continuing.', tick: s.tick };
+    }
     // Geometry stays fixed between edits. Save it only on the first edit after
     // qualifying sales, never on each tick, shipment, or subsequent teardown.
     if (layoutEdits.has(action?.type)) rememberLayout(s, this.meta);
-    const r = applyAction(s, data, action);
+    const r = planning ? applyPreparationAction(s, data, action) : applyAction(s, data, action);
     this.dirty.add(id);
     return r.ok ? { ok: true, tick: s.tick, factory: id } : { ok: false, error: r.error, tick: s.tick };
   }
@@ -614,6 +633,7 @@ export class RoomCore {
       };
       rows.push({
         id,
+        ...(this.meta.status === 'ended' && { debrief: finalDebrief(s, this.meta, s.roundTrace) }),
         costs: { ...round, materialCost, purchaseCost, runningCost, holdingCost, returnsCost, buildCost, made, defectsMade, scrapped, exits,
           ...(s.rules.advanced && {
             wages: s.stats.wageCost ?? 0, electricity: s.stats.energyCost ?? 0,
@@ -668,12 +688,13 @@ type RoundTotals = Pick<NonNullable<BoardRow['costs']>,
   'elapsedTicks' | 'inventoryTicks' | 'manufacturedReturns' | 'capitalSpent' | 'manufacturedLeadTicks' | 'operatingProfit'>;
 
 /** These integer counts drive ranking and the instructor export. BigInt stays
- * internal. Even the balanced denominator alone can exceed Number.MAX_SAFE_INTEGER. */
-function scoreBasis(mode: RoomMeta['scoring'], good: number | undefined, totals?: RoundTotals) {
+ * internal. Weighted sales squared and denominators can exceed Number.MAX_SAFE_INTEGER.
+ * Comparisons omit the target because it is identical for all factories across heats. */
+function scoreBasis(mode: RoomMeta['scoring'], good: number | undefined, totals?: RoundTotals, target = 1) {
   if (!totals) return;
   const { elapsedTicks, inventoryTicks, capitalSpent, manufacturedLeadTicks, operatingProfit, manufacturedReturns } = totals;
   const minute = 60 * data.tickRate;
-  const basis = (numerator: number, denominator: number | bigint, multiplier = 1) => ({ numerator, denominator, multiplier });
+  const basis = (numerator: number | bigint, denominator: number | bigint, multiplier = 1) => ({ numerator, denominator, multiplier });
   if (mode === 'operating' && operatingProfit != null) return basis(Math.round(operatingProfit * 100), 100);
   if (mode === 'roi' && operatingProfit != null && capitalSpent != null) return basis(Math.round(operatingProfit * 100), capitalSpent);
   if (mode === 'investment' && capitalSpent != null) return basis(capitalSpent, 1);
@@ -682,6 +703,9 @@ function scoreBasis(mode: RoomMeta['scoring'], good: number | undefined, totals?
   if (mode === 'quality' && manufacturedReturns != null) return basis(good, good + manufacturedReturns, 100);
   if (mode === 'throughput' && elapsedTicks != null) return basis(good, elapsedTicks, minute);
   if (mode === 'efficiency' && inventoryTicks != null) return basis(good, inventoryTicks, minute);
+  if (mode === 'weighted' && inventoryTicks != null) {
+    return basis(BigInt(good) ** 2n, BigInt(inventoryTicks) * BigInt(target), minute);
+  }
   if (mode === 'lead' && manufacturedLeadTicks != null) return basis(manufacturedLeadTicks, good * data.tickRate);
   if (mode === 'balanced' && inventoryTicks != null && capitalSpent != null) {
     return basis(good, BigInt(inventoryTicks) * BigInt(capitalSpent), minute * 100);
@@ -698,14 +722,14 @@ function competitionScore(mode: RoomMeta['scoring'], state: GameState, profit: n
   const shipments = good + (totals.manufacturedReturns ?? 0);
   const qualityPct = shipments ? 100 * good / shipments : undefined;
   const required = challenge?.quantity ?? (mode === 'quality' || mode === 'efficiency' ? MIN_GOOD_SALES : 0);
-  const basis = scoreBasis(mode, good, totals);
+  const basis = scoreBasis(mode, good, totals, challenge?.quantity);
   const eligible = good >= required
     && (mode !== 'roi' || good >= MIN_GOOD_SALES)
     && (!challenge || 100 * good >= shipments * challenge.minQuality)
     && ((mode !== 'roi' && mode !== 'balanced') || (totals.capitalSpent ?? 0) > 0)
     && (challenge || !requiresChallenge(mode));
   const score = eligible && basis?.denominator
-    ? basis.numerator * basis.multiplier / Number(basis.denominator)
+    ? Number(basis.numerator) * basis.multiplier / Number(basis.denominator)
     : mode === 'throughput' && !challenge ? 0 : null;
   return { manufacturedSold: good, score, ...(challenge && { qualityPct }) };
 }
@@ -741,6 +765,7 @@ export function studentRows(rows: BoardRow[], final: boolean): BoardRow[] {
   if (final) return rows;
   return rows.map(({ condition, goodSold, ...visible }) => {
     if ('costs' in visible) delete visible.costs;
+    delete visible.debrief;
     if ('winnerLayout' in visible) delete visible.winnerLayout;
     if ('productiveLayout' in visible) delete visible.productiveLayout;
     return visible;
@@ -754,7 +779,7 @@ export function resultsCsv(core: RoomCore, rows: BoardRow[]): string {
   return boardCsv(core.meta, rows, seats);
 }
 
-export function boardCsv(meta: Pick<RoomMeta, 'title' | 'code' | 'durationSec' | 'teamSize' | 'mission' | 'scoring' | 'challenge' | 'scenario' | 'defectRate'>, rows: BoardRow[], seats: ReadonlyMap<string, number>): string {
+export function boardCsv(meta: Pick<RoomMeta, 'title' | 'code' | 'durationSec' | 'preparationSec' | 'teamSize' | 'mission' | 'scoring' | 'challenge' | 'scenario' | 'defectRate'>, rows: BoardRow[], seats: ReadonlyMap<string, number>): string {
   const teamMode = (meta.teamSize ?? 1) > 1;
   const esc = (v: string | number) => {
     let s = String(v);
@@ -804,13 +829,13 @@ export function boardCsv(meta: Pick<RoomMeta, 'title' | 'code' | 'durationSec' |
     if (mission?.manufacturedOnly) cells.push('yes');
     if (custom) cells.push(meta.scoring!, r.score ?? '', r.manufacturedSold ?? '', r.score == null ? 'no' : 'yes');
     if (ratio) {
-      const basis = scoreBasis(meta.scoring, r.manufacturedSold, c);
-      cells.push(basis?.numerator ?? '', basis?.denominator.toString() ?? '', basis?.multiplier ?? '');
+      const basis = scoreBasis(meta.scoring, r.manufacturedSold, c, meta.challenge?.quantity);
+      cells.push(basis?.numerator.toString() ?? '', basis?.denominator.toString() ?? '', basis?.multiplier ?? '');
     }
     if (teamMode) cells.push((r.members ?? []).join('; '));
     return cells.map(esc).join(',');
   });
   const format = teamMode ? `, teams of up to ${meta.teamSize}` : ', solo';
   const quality = `, defect rate ${Math.round((meta.defectRate ?? 0) * 100)}%`;
-  return [`# ${meta.title.replace(/[\r\n]+/g, ' ')} (${meta.code}), scheduled ${meta.durationSec / 60} min${format}${quality}`, head.join(','), ...lines].join('\n') + '\n';
+  return [`# ${meta.title.replace(/[\r\n]+/g, ' ')} (${meta.code}), scheduled ${meta.durationSec / 60} min${meta.preparationSec ? ', preparation ' + meta.preparationSec / 60 + ' min' : ''}${format}${quality}`, head.join(','), ...lines].join('\n') + '\n';
 }

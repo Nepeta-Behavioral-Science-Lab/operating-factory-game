@@ -1,5 +1,15 @@
 # Factory Ops changelog
 
+## v0.1.9
+
+- Start new competitions with a $500 equipment budget and two minutes to build, move and configure machines before the 10-minute production round. Instructors can change the budget and preparation time or turn preparation off.
+- Keep inventory efficiency as the default for the 160-sheet challenge. Instructors can select output-weighted efficiency to reward deliveries above the target.
+- Schedule batches at extractors and purchasing docks. Check remaining capital, qualification progress and close scores during play.
+- After the round, compare two factories’ delivery rates, inventory, buffer settings and decisions over time. Explore the charts and discussion prompts in English or Traditional Chinese.
+- Exclude resold materials from manufacturing charts and handle incomplete multiplayer actions without interrupting play.
+
+[Changes since v0.1.8](https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game/compare/v0.1.8...v0.1.9)
+
 ## v0.1.8
 
 - Start new rooms and campaigns with an editable 10-minute inventory efficiency challenge for 160 good steel sheets. Replacement rooms retain the instructor’s settings.

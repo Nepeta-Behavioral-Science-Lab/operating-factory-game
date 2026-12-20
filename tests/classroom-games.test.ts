@@ -26,23 +26,23 @@ function classroom(setup: Partial<RoomMeta>, setupMs = 0, names = ['A', 'B']) {
     for (const [i, machine] of ['extractor','melter','roller','sales_dock'].entries()) {
       act(id, { type: 'place', machine, x: 1 + 2*i, y: 2, dir: 0 });
     }
-    expect(room.act(id, { type: 'place', machine: 'conveyor', x: 10, y: 2, dir: 0 }, 0, start + setupMs))
+    expect(room.act(id, { type: 'place', machine: 'roller', x: 10, y: 2, dir: 0 }, 0, start + setupMs))
       .toMatchObject({ ok: false, error: 'Capital budget exceeded.' });
   }
   return { room, ids, act };
 }
 
-it('ranks three release rates under the default competition rules with one minute for setup', () => {
+it('ranks three release rates under the default competition rules with a separate preparation clock', () => {
   const { room, ids, act } = classroom(DEFAULT_COMPETITION, 60_000, ['Full', 'Paced', 'Slow']);
   act(ids[1], { type: 'setRate', x: 1, y: 2, perMin: 40 });
   act(ids[2], { type: 'setRate', x: 1, y: 2, perMin: 30 });
-  room.end(start + 600_000);
+  room.end(start + 720_000);
   const rows = room.leaderboard();
   expect(rows.map(r => [r.name, r.manufacturedSold, r.rank])).toEqual([
-    ['Paced', 178, 1], ['Full', 179, 2], ['Slow', 133, 0],
+    ['Paced', 198, 1], ['Full', 199, 2], ['Slow', 148, 0],
   ]);
-  expect(rows[0].score).toBeCloseTo(9.042, 3);
-  expect(rows[1].score).toBeCloseTo(1.628, 3);
+  expect(rows[0].score).toBeCloseTo(9.047, 3);
+  expect(rows[1].score).toBeCloseTo(1.626, 3);
   expect(rows[2].score).toBeNull();
 });
 

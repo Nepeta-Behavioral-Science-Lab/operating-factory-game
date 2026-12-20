@@ -12,13 +12,14 @@ export { Campaign };
 import { DurableObject } from 'cloudflare:workers';
 import { CREDIT_LIMIT_CHOICES, DEFAULT_CREDIT_LIMIT, DEFAULT_DATA, DEFAULT_DEFECT_RATE, DEFECT_RATE_CHOICES, EXPANSION_PRESETS, deserialize, expansionLayoutError, maxStartTier, serialize, type Action, type ExpansionLayout } from '../src/engine';
 import {
-  SCORING_MODES, challengeError, scenarioError, CODE_ALPHABET, CODE_LENGTH, MAX_DURATION_MIN, MIN_DURATION_MIN, cancellationError, deliveryItems, deliveryMissionError, normaliseCode, teamSettingsError, MAX_CAMPAIGN_PLAYERS, MAX_CAMPAIGN_TEAMS, MAX_TEAM_SIZE, TICK_MS, isCampaignCode,
+  SCORING_MODES, challengeError, scenarioError, CODE_ALPHABET, CODE_LENGTH, MAX_DURATION_MIN, MIN_DURATION_MIN, MAX_PREPARATION_MIN, cancellationError, deliveryItems, deliveryMissionError, normaliseCode, teamSettingsError, MAX_CAMPAIGN_PLAYERS, MAX_CAMPAIGN_TEAMS, MAX_TEAM_SIZE, TICK_MS, isCampaignCode,
   type BoardRow, type CampaignStandings, type ClientMsg, type CreateRoomRequest, type JoinResponse, type RoomInfo, type DeliveryMission, type ServerMsg,
 } from '../src/shared/protocol';
 import { MAPS, RoomCore, randomId, resultsCsv, studentRows, type PlayerRec, type RoomMeta, type TeamRec } from './room-core';
 
 /** Team settings of a new room, as stored in its metadata. */
 export interface RoomSettings {
+  preparationSec?: number;
   scenario?: CreateRoomRequest['scenario'];
   assistance?: CreateRoomRequest['assistance'];
   mission?: DeliveryMission;
@@ -77,10 +78,16 @@ export default {
       if (!(durationMin >= MIN_DURATION_MIN && durationMin <= MAX_DURATION_MIN)) {
         return json({ error: `Duration must be ${MIN_DURATION_MIN} to ${MAX_DURATION_MIN} minutes.` }, 400);
       }
+      const { preparationSec } = body;
+      if (preparationSec !== undefined && (!Number.isInteger(preparationSec) || preparationSec < 0 ||
+          preparationSec > MAX_PREPARATION_MIN * 60 || preparationSec % 60 !== 0)) {
+        return json({ error: `Preparation must be 0 to ${MAX_PREPARATION_MIN} whole minutes.` }, 400);
+      }
       const title = String(body.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 60) || 'Factory competition';
       const highestTier = maxStartTier(MAPS[Object.keys(MAPS)[0]], DEFAULT_DATA);
       const maxTier = body.maxTier ?? highestTier;
       const teams: RoomSettings = {
+        preparationSec,
         scenario: body.scenario,
         assistance: body.assistance ?? 'standard',
         scoring: body.mission ? undefined : body.scoring,
@@ -195,6 +202,7 @@ export class Room extends DurableObject<Env> {
     const now = Date.now();
     const meta: RoomMeta = {
       code, title, hostKey: randomId(24), mapId: Object.keys(MAPS)[0], durationSec,
+      preparationSec: teams?.preparationSec,
       assistance: teams?.assistance ?? 'standard',
       mission: teams?.mission,
       scoring: teams?.scoring,
@@ -340,7 +348,9 @@ export class Room extends DurableObject<Env> {
       this.campaignStartPending = true;
     }
     if (startedAt && core.meta.status === 'lobby') {
-      const err = core.start(startedAt, true);
+      // The coordinator sends production time. RoomCore.start expects the
+      // opening of preparation, even when a new heat joins after production.
+      const err = core.start(startedAt - (core.meta.preparationSec ?? 0) * 1000, true);
       if (err) throw new Error(err);
       this.campaignStartPending = true;
     }
@@ -370,7 +380,9 @@ export class Room extends DurableObject<Env> {
     }
     // Never roll back a previously acknowledged simulation tick when the host ends a campaign.
     let cutoff = requestedEnd;
-    for (const state of core.states.values()) cutoff = Math.max(cutoff, core.meta.startedAt + state.tick * TICK_MS);
+    for (const state of core.states.values()) {
+      if (state.tick > 0) cutoff = Math.max(cutoff, core.meta.startedAt + state.tick * TICK_MS);
+    }
     core.meta.frozenAt = Math.min(cutoff, core.meta.startedAt + core.meta.durationSec * 1000);
     this.save();
     return core.meta.frozenAt;
@@ -383,7 +395,9 @@ export class Room extends DurableObject<Env> {
       // An action can cross a tick boundary while the coordinator's RPC is in flight.
       // No factory can rewind. Bring its peers up to the latest official tick instead.
       let sample = Math.min(asOf, Date.now());
-      for (const state of core.states.values()) sample = Math.max(sample, core.meta.startedAt + state.tick * TICK_MS);
+      for (const state of core.states.values()) {
+        if (state.tick > 0) sample = Math.max(sample, core.meta.startedAt + state.tick * TICK_MS);
+      }
       core.advanceAll(sample);
       this.save();
     }
@@ -516,7 +530,7 @@ export class Room extends DurableObject<Env> {
     if (core.meta.status === 'cancelled') return;
     const s = core.states.get(core.factoryOf(playerId) ?? '');
     if (!s) return;
-    const { deliveredPlan, heldPlan, ...snapshot } = s;
+    const { deliveredPlan, heldPlan, roundTrace, ...snapshot } = s;
     this.send(ws, { t: 'snapshot', state: serialize(snapshot), serverTime: Date.now() });
   }
 
@@ -587,8 +601,8 @@ export class Room extends DurableObject<Env> {
 
     if (core.meta.campaignCode && !url.pathname.endsWith('/ws')) return json({ error: 'Use the campaign code.' }, 403);
     if (url.pathname.endsWith('/info') && req.method === 'GET') {
-      const { title, durationSec, mission, scoring, challenge, scenario, startTier, maxTier, status } = core.meta;
-      return json({ title, durationSec, mission, scoring, challenge, scenario, startTier, maxTier, ...(status === 'cancelled' && { status }) });
+      const { title, durationSec, preparationSec, mission, scoring, challenge, scenario, startTier, maxTier, status } = core.meta;
+      return json({ title, durationSec, preparationSec, mission, scoring, challenge, scenario, startTier, maxTier, ...(status === 'cancelled' && { status }) });
     }
 
     if (url.pathname.endsWith('/cancel') && req.method === 'POST') {
@@ -674,7 +688,7 @@ export class Room extends DurableObject<Env> {
     }
     const a = ws.deserializeAttachment() as { role: 'host' | 'player'; id?: string };
     const now = Date.now();
-    if (msg.t === 'ping') return;
+    if (!msg || msg.t === 'ping') return;
     if (core.meta.status === 'cancelled') {
       if (msg.t === 'act') return this.send(ws, { t: 'ack', seq: msg.seq, ok: false, error: 'This competition was cancelled.', tick: core.clockTick(now) });
       return;
@@ -749,11 +763,12 @@ export class Room extends DurableObject<Env> {
         if (!core.meta.campaignCode) await this.finish(now);
         return this.send(ws, { t: 'ack', seq: msg.seq, ok: false, error: 'Time is up.', tick: core.clockTick(now) });
       }
-      const r = core.act(id, msg.action as Action, msg.tick, now);
+      const r = core.act(id, msg.action as Action, msg.tick, now, msg.preparing === true);
       if (r.ok && r.factory && !this.saveAction(r.factory, r.tick)) {
         return this.send(ws, { t: 'ack', seq: msg.seq, ok: false, error: 'The change could not be saved. Please try again.', tick: r.tick });
       }
       this.send(ws, { t: 'ack', seq: msg.seq, ok: r.ok, error: r.error, tick: r.tick });
+      if (!r.ok && msg.preparing) this.sendSnapshot(ws, id);
       // Teammates (and the sender, whose view may have missed a teammate's change) get the shared factory.
       if (r.ok && r.factory && core.teamMode) this.queueTeamSync(r.factory);
     }

@@ -18,13 +18,13 @@ For lesson planning, the [production capacity table](docs/120226-v03-production-
 
 ## Classroom tools in this checkout
 
-New rooms and campaigns start with a **10-minute inventory efficiency challenge**. Teams must sell at least 160 good steel sheets made on site with 100% acceptance. Setup time counts. The exercise uses Standard assistance, Tier 1, a $400 capital limit and seed 7. Expansion, defects, credit and advanced operations start off.
+New rooms and campaigns start with a **10-minute inventory efficiency challenge**. Teams must sell at least 160 good steel sheets made on site with 100% acceptance. By default, teams have two additional minutes to build, reposition by removing and rebuilding at full refund, and configure equipment. Production starts automatically. Set preparation to zero to include setup in the production clock. The exercise uses Standard assistance, Tier 1, a $500 capital limit and seed 7. Expansion, defects, credit and advanced operations start off.
 
 Before creating a competition, change the duration, scoring, target or factory settings as needed. Raise **Max tier** to choose higher-tier products. Clear **Set a common product target** for an open inventory efficiency contest. Clear the capital budget or seed under **Custom scenario** to remove the spending cap or use a random shared seed. Replacement rooms keep the previous settings.
 
 For a layout challenge, start with **Standard**. Students can inspect machine states, utilisation, queues and their own trends. They must decide what to change. **Examination** also removes historical charts and computed utilisation, leaving observed times. **Guided** adds station navigation, heatmaps, a Little’s Law check, capacity and unit-cost planning, upgrade previews and comparisons. The full analysis opens for debriefing after a competition. CSV retains the legacy `profit` column for cash change and reports `operating_profit` separately. Instructors can pause all factories, review the winning layout at the last qualifying shipment (at the finish for a delivery race), compare it with the closing layout and export results.
 
-In **Custom scenario**, set starting cash, a separate capital budget, demand, machine prices, reliability and a common seed. New equipment, upgrades, Six Sigma and land consume capital. Selling equipment refunds cash without restoring that budget. Undoing the sale restores equipment without charging capital twice.
+In **Custom scenario**, set starting cash, a separate capital budget, demand, machine prices, reliability and a common seed. New equipment, upgrades, Six Sigma and land consume capital. During production, selling equipment refunds cash without restoring that budget. Undoing the sale restores equipment without charging capital twice.
 
 For a fair layout comparison, give everyone the same product, tiers and prices. Choose a minimum good quantity and acceptance percentage. Only final processing in the factory earns manufacturing credit. Inspection alone earns none. Acceptance is good sales divided by all shipped units of that locally made product, including returns. Other products still use inventory and affect operating profit. Unqualified factories have no rank. Without a common product, quality and inventory efficiency require ten good manufactured sales.
 
@@ -34,7 +34,12 @@ For a fair layout comparison, give everyone the same product, tiers and prices. 
 | Cash change or operating profit | Cash change includes construction and resale. Operating profit deducts materials, purchases, running costs, holding and returns from revenue. |
 | Return on investment | Operating profit in cents divided by gross capital spent in dollars gives the percentage for this round. Requires positive spending and at least ten eligible good sales. |
 | Inventory, lead time or investment | Minimize the whole factory’s mean on-site inventory, the mean time from oldest input to eligible good sale, or gross capital spending. Each requires a product target. |
+| Output-weighted efficiency | Multiply inventory efficiency by qualifying deliveries divided by the target. Requires a product target. |
 | Inventory efficiency per $100 | Maximize eligible good sales per minute divided by round mean inventory, multiplied by 100 divided by gross capital spent. Requires a product target and positive spending. |
+
+Once results are final, **Round review** compares two factories. Move the time slider to inspect each interval’s mean on-site inventory and good deliveries per minute. In a product challenge only the chosen on-site product contributes deliveries, while inventory covers the whole factory. Closing controls and a decision timeline explain rate, buffer, batch and power changes. Decisions made before production appear at 0:00. Long histories keep up to 60 scheduled intervals plus the final reading, 24 station settings and 24 selected decisions. A notice identifies partial histories. Instructors can use the discussion prompts after the charts.
+
+Select an extractor or purchasing dock and open **Settings** to schedule batches. Enter units and seconds between batch starts. The source runs at full speed until the batch is released or the interval ends. Unused capacity expires. Return to full speed to restore the steady-rate control.
 
 A five-minute Tier 1 example uses a $400 capital limit, no expansion or defects, and a target of 40 steel sheets at 100% acceptance. Compare a direct extractor → melter → roller → sales dock line at full speed with one releasing 40 scrap/min. Run a delivery race first and an inventory efficiency challenge second. Ask students why the winning strategy changes. Use a one-to-one route for the guided Little’s Law exercise. The sheet line combines two scrap into one billet.
 

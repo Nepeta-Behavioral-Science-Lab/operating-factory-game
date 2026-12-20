@@ -22,13 +22,14 @@ for (const [lang, size, api] of [['en', 'classroom', 'rooms'], ['zh', 'campaign'
     await expect(field('capitalBudget')).toBeVisible();
     const initial = await submit();
     expect(initial).toMatchObject({
-      durationMin: 10, scoring: 'efficiency', assistance: 'standard',
+      durationMin: 10, preparationSec: 120, scoring: 'efficiency', assistance: 'standard',
       challenge: { item: 'steel_sheet', quantity: 160, minQuality: 100 },
       startTier: 1, maxTier: 1, expansion: false, creditLimit: 0, defectRate: 0,
     });
-    expect(initial.scenario).toEqual({ capitalBudget: 400, seed: 7 });
+    expect(initial.scenario).toEqual({ capitalBudget: 500, seed: 7 });
     expect(initial).not.toHaveProperty('mission');
 
+    await field('preparation').fill('0');
     await field('duration').fill('15');
     await field('maxTier').selectOption('2');
     await field('startTier').selectOption('2');
@@ -42,7 +43,7 @@ for (const [lang, size, api] of [['en', 'classroom', 'rooms'], ['zh', 'campaign'
     await field('seed').fill('');
     const edited = await submit();
     expect(edited).toMatchObject({
-      durationMin: 15, scoring: 'efficiency', challenge: { item: 'copper_wire', quantity: 90, minQuality: 95 },
+      durationMin: 15, preparationSec: 0, scoring: 'efficiency', challenge: { item: 'copper_wire', quantity: 90, minQuality: 95 },
       startTier: 2, maxTier: 2, expansion: true, creditLimit: 500, defectRate: 0.02,
     });
     expect(edited).not.toHaveProperty('scenario');
@@ -96,7 +97,7 @@ test('replacement preserves a product target and capital budget in Traditional C
   await page.addInitScript(() => localStorage.setItem('factory-ops-lang', 'zh'));
   await page.route('**/api/rooms', r => r.fulfill({ json: { code: 'ABC234', hostKey: 'test' } }));
   await page.routeWebSocket(/\/ws\?/, ws => {
-    const room = { code: 'ABC234', title: 'Class', status: 'cancelled', teamSize: 1, durationSec: 600, playerCount: 0,
+    const room = { code: 'ABC234', title: 'Class', status: 'cancelled', preparationSec: 180, teamSize: 1, durationSec: 600, playerCount: 0,
       scoring: 'operating', challenge, startTier: 1, maxTier: 3, scenario: { capitalBudget: 3100 } };
     ws.send(JSON.stringify({ t: 'room', room, serverTime: Date.now() }));
   });
@@ -110,6 +111,7 @@ test('replacement preserves a product target and capital budget in Traditional C
   await expect(page.locator('[name=challengeQuantity]')).toHaveValue('25');
   await expect(page.locator('[name=challengeQuality]')).toHaveValue('92');
   await expect(page.locator('[name=capitalBudget]')).toHaveValue('3100');
+  await expect(page.locator('[name=preparation]')).toHaveValue('3');
   await expect(page.locator('[name=seed]')).toHaveValue('');
 });
 
@@ -152,4 +154,42 @@ test('a competitor sees their budget, progress and lead time units', async ({ pa
   await expect(goal).toContainText('$650');
   await expect(goal).toContainText('12 / 10 · 100.00% / 95%');
   await expect(goal).toContainText('7.500 s');
+  await expect(goal.locator('.target-gap')).toContainText('Qualified');
+});
+
+test('preparation freezes the clock then begins production and disambiguates close scores', async ({page}) => {
+  await page.addInitScript(() => localStorage.setItem('factory-ops-seat', JSON.stringify({code:'ABC234',playerId:'p1',token:'test',name:'Test'})));
+  const s=createLevelGame(LEVELS[3], DEFAULT_DATA);
+  await page.routeWebSocket(/\/ws\?/, ws => {
+    const serverTime=Date.now();
+    const room={code:'ABC234', title:'Ready',status:'running',teamSize:1,durationSec:600,preparationSec:120,
+      startedAt:serverTime+3000,playerCount:2,scoring:'efficiency',scenario:{capitalBudget:500}};
+    const rows=[1.62147,1.62115].map((score,i)=>({id:'p'+(i+1),name:'Player '+i,rank:i+1,manufacturedSold:178,score}));
+    ws.send(JSON.stringify({t:'room',room,serverTime}));
+    ws.send(JSON.stringify({t:'snapshot',state:serialize(s),serverTime}));
+    ws.send(JSON.stringify({t:'board',final:false,rows,you:rows[0],total:2,serverTime}));
+  });
+  await page.goto('/');
+  await page.locator('[data-menu="join-game"]').click();
+  await page.locator('[data-menu="rejoin"]').click();
+  await expect(page.locator('#prep-timer')).toContainText('Preparation');
+  await expect(page.locator('#level-panel .prep-note')).toContainText('full refund');
+  await expect(page.locator('#level-panel .board')).toContainText('1.6215');
+  await expect(page.locator('#level-panel .board')).toContainText('1.6212');
+  await expect(page.locator('#prep-timer')).toBeHidden({timeout:7000});
+  await expect(page.locator('#level-panel .goal')).toContainText(/10:00|9:59/);
+});
+
+test('output weighting requires a target and explains the bonus', async ({page})=>{
+  await page.route('**/api/rooms',r=>r.fulfill({status:400,json:{error:'Test'}}));
+  await page.goto('/');
+  await page.locator('[data-menu=host-game]').click();
+  const form=page.locator('[data-form=host]');
+  await form.locator('[name=challengeEnabled]').uncheck();
+  await form.locator('[name=scoring]').selectOption('weighted');
+  await expect(form.locator('[name=challengeQuantity]')).toBeVisible();
+  await expect(form.locator('[data-scoring-rule]')).toContainText('10%');
+  const sent=page.waitForRequest('**/api/rooms');
+  await form.locator('[type=submit]').click();
+  expect((await sent).postDataJSON()).toMatchObject({scoring:'weighted',challenge:{quantity:160}});
 });

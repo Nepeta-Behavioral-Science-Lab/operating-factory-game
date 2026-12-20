@@ -77,6 +77,32 @@ const row = (teamNo, finishTick, delivered = 5) => ({
 });
 
 describe('campaign enrollment and standings', () => {
+  it('samples all heats at tick zero while preparing, without shortening a paused countdown', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(1_000_000);
+      const c = await fixture(2, 26, 52, { preparationSec: 120 });
+      await c.join('A', 'T1');
+      await c.join('B', 'T26');
+      for (const heat of c.rooms.values()) heat.rows = [{ ...row(1, null, 0), costs: { elapsedTicks: 0 } }];
+      expect(await (await c.host('start', {})).json()).toMatchObject({
+        room: { status: 'running', startedAt: 1_120_000, preparationSec: 120 },
+      });
+      vi.setSystemTime(1_010_055);
+      await c.alarm();
+      expect(c.ctx.storage.setAlarm).toHaveBeenLastCalledWith(1_020_000);
+      expect(await (await c.host('board')).json()).toMatchObject({ asOf: 1_010_055, final: false });
+      expect(await (await c.host('pause', {})).json()).toMatchObject({ room: { pausedAt: 1_010_055 } });
+      c.reload();
+      vi.setSystemTime(2_010_055);
+      await c.alarm();
+      expect(await (await c.host('resume', {})).json()).toMatchObject({ room: { startedAt: 2_120_000 } });
+      for (const heat of c.rooms.values()) expect(heat.startedAt).toBe(2_120_000);
+      vi.setSystemTime(2_050_000);
+      expect(await (await c.host('end', {})).json()).toMatchObject({ room: { status: 'ended', endedAt: 2_050_000 } });
+    } finally { vi.useRealTimers(); }
+  });
+
   it('pauses all heats including late arrivals and excludes pauses from the final elapsed time', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
@@ -286,7 +312,7 @@ describe('campaign enrollment and standings', () => {
     const closing = { floors: [], stations: [] };
     const productive = { floors: [], stations: [{ type: 'extractor' }] };
     for (const [ticket, finish] of [[first, 30], [second, 40]]) {
-      c.rooms.get(ticket.roomCode).rows = [{ ...row(1, finish), winnerLayout: closing, productiveLayout: productive }];
+      c.rooms.get(ticket.roomCode).rows = [{ ...row(1, finish), winnerLayout: closing, productiveLayout: productive, debrief: {samples:[[0,0,0]], settings:[],events:[]} }];
     }
     await c.host('start', {});
     await c.alarm();
@@ -295,11 +321,13 @@ describe('campaign enrollment and standings', () => {
     for (const r of [...live.rows, ...pushed.top, ...pushed.own]) {
       expect(r).not.toHaveProperty('winnerLayout');
       expect(r).not.toHaveProperty('productiveLayout');
+      expect(r).not.toHaveProperty('debrief');
     }
     await c.host('end', {});
     c.reload();
     const final = await (await c.host('board')).json();
     expect(final.rows[0]).toMatchObject({ id: 'T1', winnerLayout: closing, productiveLayout: productive });
+    expect(final.rows.every(r=>r.debrief?.samples.length===1)).toBe(true);
     expect(final.rows[1]).not.toHaveProperty('productiveLayout');
     expect(final.rows[1]).not.toHaveProperty('winnerLayout');
   });

@@ -72,10 +72,12 @@ export interface Entity {
   status: MachineStatus;
   /** Player-set input buffer size per item; null uses the default. */
   bufferCap: number | null;
-  /** Player-set release limit for extractors in units per minute; null means unlimited. */
+  /** A null rate means full speed, subject to an optional batch schedule. */
   rateLimit: number | null;
   /** Fraction of a paced release, in units of 1 / (60 × tickRate). */
   releaseCredit?: number;
+  /** Production ticks only. Unused releases expire at nextTick, including while off. */
+  batch?: { size: number; intervalSec: number; nextTick: number; remaining: number };
   kanbanCards?: number;
   express?: boolean;
   /** Paid supplier orders. Their item and due date are fixed when ordered. */
@@ -305,6 +307,7 @@ export type Action =
   | { type: 'setRecipe'; x: number; y: number; recipe: string }
   | { type: 'setBufferCap'; x: number; y: number; cap: number | null }
   | { type: 'setRate'; x: number; y: number; perMin: number | null }
+  | { type: 'setBatch'; id: number; x: number; y: number; size: number; intervalSec: number }
   | { type: 'setStaff'; id: number; x: number; y: number; staffed: boolean }
   | { type: 'setConwip'; cap: number | null }
   | { type: 'setSupply'; id: number; x: number; y: number; cards: number | null; express: boolean }
@@ -321,6 +324,8 @@ export type ActionResult = { ok: true } | { ok: false; error: string };
 const OUT_CAP = 4;
 const EXTRACTOR_OUT_CAP = 2;
 export const MAX_BUFFER = 10;
+export const MAX_BATCH_SIZE = 600;
+export const MAX_BATCH_INTERVAL_SEC = 600;
 
 /** Defect rates a host or player can choose for a competition or free game, and the default. */
 export const DEFECT_RATE_CHOICES = [0, 0.02, 0.05, 0.1] as const;
@@ -597,6 +602,27 @@ export function extractorCapacity(state: GameState, data: GameData, e: Entity): 
   return releaseCapacity(state, data, def, e.level, cells);
 }
 
+/** Use complete machine cycles instead of a rounded units/minute estimate. */
+export function batchCapacity(state: GameState, data: GameData, e: Entity, intervalSec: number): number {
+  if (!Number.isInteger(intervalSec) || intervalSec < 1 || intervalSec > MAX_BATCH_INTERVAL_SEC) return 0;
+  const def = data.machines[e.type];
+  const cells = def.kind === 'purchaser' ? 1 : def.kind === 'extractor' ? extractorSource(state, data, e).cells : 0;
+  const ticks = releaseTicks(def, cells * machineSpeed(state, data, e));
+  return Math.min(MAX_BATCH_SIZE, Math.floor(intervalSec * data.tickRate / ticks));
+}
+
+/** The pair (0,0) returns the source to continuous operation. */
+export function batchError(state: GameState, data: GameData, e: Entity, size: number, intervalSec: number): string | null {
+  const kind = data.machines[e.type].kind;
+  if (kind !== 'extractor' && kind !== 'purchaser') return 'Choose an extractor or purchasing dock.';
+  if (size === 0 && intervalSec === 0) return null;
+  if (!Number.isInteger(size) || size < 1 || size > MAX_BATCH_SIZE ||
+      !Number.isInteger(intervalSec) || intervalSec < 1 || intervalSec > MAX_BATCH_INTERVAL_SEC) {
+    return 'Use whole batch sizes and intervals from 1 to 600.';
+  }
+  return size > batchCapacity(state, data, e, intervalSec) ? 'Batch exceeds capacity for this interval.' : null;
+}
+
 export function machineCost(state: GameState, def: MachineDef): number {
   return state.rules.machineCosts?.[def.id] ?? def.cost;
 }
@@ -690,11 +716,16 @@ function breakFlow(s: GameState, source: number | undefined) {
 }
 
 /** Sell machines for their refund and remember them (emptied) so the sale can be undone. */
-function sellEntities(state: GameState, data: GameData, list: Entity[]): void {
+function sellEntities(state: GameState, data: GameData, list: Entity[], preparing: boolean): ActionResult {
+  // A plan can only release the exact investment in unused equipment.
+  if (preparing && (list.some(e => unitsHeld(e) || e.inbound?.length)
+      || list.reduce((sum, e) => sum + e.spent, 0) > (state.stats.capitalSpent ?? 0))) {
+    return { ok: false, error: 'Unavailable during preparation.' };
+  }
   let refund = 0;
   const kept: Entity[] = [];
   for (const e of list) {
-    refund += Math.floor(e.spent * data.refundRate);
+    refund += preparing ? e.spent : refundOf(data, e);
     state.stats.scrapped += unitsHeld(e) + (e.inbound?.length ?? 0);
     visitHeld(e, source => breakFlow(state, source));
     delete e.pendingFlow;
@@ -709,7 +740,9 @@ function sellEntities(state: GameState, data: GameData, list: Entity[]): void {
   }
   state.cash += refund;
   state.stats.buildCost -= refund;
+  if (preparing) state.stats.capitalSpent = (state.stats.capitalSpent ?? 0) - refund;
   state.lastSold = { tick: state.tick, refund, entities: kept };
+  return { ok: true };
 }
 
 /** Refund for selling a machine. */
@@ -833,11 +866,33 @@ export function rebuildOccupancy(state: GameState, data: GameData): void {
 // ---------- actions ----------
 
 export function applyAction(state: GameState, data: GameData, a: Action): ActionResult {
+  return commitAction(state, data, a, false);
+}
+
+/** Only the room clock may choose preparation. The first production tick also
+ * starts at tick zero and must follow the normal resale rules. */
+export function applyPreparationAction(state: GameState, data: GameData, a: Action): ActionResult {
+  if (state.tick !== 0) return { ok: false, error: 'Preparation has ended.' };
+  switch (a.type) {
+    case 'place': case 'remove': case 'sell': case 'rotate': case 'upgrade':
+    case 'setRecipe': case 'setBufferCap': case 'setRate': case 'setBatch': case 'setPower':
+    case 'setOutputs': case 'setPorts': case 'setRoute': case 'setPurchase':
+    case 'setStaff': case 'setConwip': case 'setSupply': case 'setFulfillment':
+      return commitAction(state, data, a, true);
+    default:
+      return { ok: false, error: 'Unavailable during preparation.' };
+  }
+}
+
+function commitAction(state: GameState, data: GameData, a: Action, preparing: boolean): ActionResult {
   const previousSale = state.lastSold;
-  const result = performAction(state, data, a);
+  // An older server may receive a decision from a newer client.
+  const result = performAction(state, data, a, preparing) ?? { ok: false, error: 'Unknown action.' };
   if (result?.ok) {
     const target = 'x' in a ? getEntity(state, a.x, a.y) : undefined;
     recordDecision(state, a, target, previousSale);
+    // An uncommitted removal must never be restored by a production undo.
+    if (preparing) state.lastSold = null;
   }
   return result;
 }
@@ -862,7 +917,7 @@ function invest(state: GameState, cost: number, research = 0): string | null {
   return null;
 }
 
-function performAction(state: GameState, data: GameData, a: Action): ActionResult {
+function performAction(state: GameState, data: GameData, a: Action, preparing: boolean): ActionResult {
   switch (a.type) {
     case 'setFulfillment': {
       if (state.rules.advanced !== true || !validPolicy(a.policy)) return { ok: false, error: 'Not available yet.' };
@@ -911,8 +966,7 @@ function performAction(state: GameState, data: GameData, a: Action): ActionResul
     case 'remove': {
       const e = getEntity(state, a.x, a.y);
       if (!e) return { ok: false, error: 'Nothing to remove.' };
-      sellEntities(state, data, [e]);
-      return { ok: true };
+      return sellEntities(state, data, [e], preparing);
     }
     case 'sell': {
       const w = Math.floor(a.w), h = Math.floor(a.h);
@@ -926,8 +980,7 @@ function performAction(state: GameState, data: GameData, a: Action): ActionResul
         }
       }
       if (!found.size) return { ok: false, error: 'Nothing to remove.' };
-      sellEntities(state, data, [...found.values()]);
-      return { ok: true };
+      return sellEntities(state, data, [...found.values()], preparing);
     }
     case 'undoSell': {
       const b = state.lastSold;
@@ -1013,7 +1066,8 @@ function performAction(state: GameState, data: GameData, a: Action): ActionResul
       if (!def.recipes?.includes(a.recipe)) return { ok: false, error: 'This machine cannot run that recipe.' };
       if (!state.rules.allowed && !isUnlocked(state, data.recipes[a.recipe].research)) return { ok: false, error: 'Recipe not researched yet.' };
       if (e.recipe === a.recipe) return { ok: true };
-      if (state.rules.advanced === true) changeover(e, a.recipe, data.tickRate);
+      if (preparing && unitsHeld(e)) return { ok: false, error: 'Unavailable during preparation.' };
+      if (!preparing && state.rules.advanced === true) changeover(e, a.recipe, data.tickRate);
       state.stats.scrapped += unitsHeld(e) - (e.belt ? 1 : 0);
       visitHeld(e, source => breakFlow(state, source));
       e.recipe = a.recipe;
@@ -1053,13 +1107,29 @@ function performAction(state: GameState, data: GameData, a: Action): ActionResul
       if (kind === 'purchaser') e.express = a.express;
       return { ok: true };
     }
+    case 'setBatch': {
+      const e = stationForAction(state, a);
+      if (!e) return { ok: false, error: 'Choose an extractor or purchasing dock.' };
+      const { size, intervalSec } = a;
+      const error = batchError(state, data, e, size, intervalSec);
+      if (error) return { ok: false, error };
+      // Repeated saves of the same settings cannot create extra releases.
+      if (!size) delete e.batch;
+      else if (e.batch?.size !== size || e.batch.intervalSec !== intervalSec) {
+        e.batch = { size, intervalSec, remaining: size, nextTick: state.tick + intervalSec * data.tickRate };
+      }
+      e.rateLimit = null;
+      e.releaseCredit = 0;
+      return { ok: true };
+    }
     case 'setRate': {
       const e = getEntity(state, a.x, a.y);
       if (!e) return { ok: false, error: 'No machine here.' };
       const rk = data.machines[e.type].kind;
       if (rk !== 'extractor' && rk !== 'purchaser') return { ok: false, error: 'Only extractors have a release limit.' };
       if (a.perMin !== null && (!Number.isInteger(a.perMin) || a.perMin < 1 || a.perMin > 600)) return { ok: false, error: 'Release limit must be 1 to 600 per minute.' };
-      if (e.rateLimit !== a.perMin) e.releaseCredit = 0;
+      if (e.batch || e.rateLimit !== a.perMin) e.releaseCredit = 0;
+      delete e.batch;
       e.rateLimit = a.perMin;
       return { ok: true };
     }
@@ -1102,7 +1172,7 @@ function performAction(state: GameState, data: GameData, a: Action): ActionResul
       if (data.machines[e.type].kind !== 'purchaser') return { ok: false, error: 'Only purchasing docks buy parts.' };
       if (a.item !== null && !purchasable(data, floorAt(state, e.y)!.id).includes(a.item)) return { ok: false, error: 'This part cannot be bought here.' };
       if (e.recipe === a.item) return { ok: true };
-      if (state.rules.advanced === true) changeover(e, a.item, data.tickRate);
+      if (!preparing && state.rules.advanced === true) changeover(e, a.item, data.tickRate);
       e.recipe = a.item;
       e.progress = 0;
       e.releaseCredit = 0;
@@ -1560,6 +1630,11 @@ function stepRelease(state: GameState, data: GameData, e: Entity, def: MachineDe
   const buying = def.kind === 'purchaser';
   const advanced = state.rules.advanced === true;
   if (advanced && buying) receiveParts(e, state.tick, EXTRACTOR_OUT_CAP);
+  // Receiving paid orders continues even when new releases are waiting.
+  if (e.batch?.remaining === 0) {
+    e.status = 'idle';
+    return false;
+  }
   const source = buying ? { item: e.recipe, cells: 1 } : extractorSource(state, data, e);
   const item = source.item;
   if (!item || !data.items[item]) {
@@ -1602,6 +1677,7 @@ function stepRelease(state: GameState, data: GameData, e: Entity, def: MachineDe
   e.status = 'working';
   e.progress += work;
   if (e.progress < need) return true;
+  if (e.batch) e.batch.remaining--;
   if (limit !== null) e.releaseCredit = Math.max(0, (e.releaseCredit ?? 0) - minute);
   state.cash -= price;
   if (buying) state.stats.purchaseCost += price;
@@ -1801,6 +1877,13 @@ export function step(state: GameState, data: GameData): void {
         routers.push(e);
         continue;
     }
+    // Anchor windows to the original schedule even during power-off,
+    // blocking or a temporary sale. No missed quota carries forward.
+    if (e.batch && state.tick >= e.batch.nextTick) {
+      const period = e.batch.intervalSec * data.tickRate;
+      e.batch.nextTick += (1 + Math.floor((state.tick - e.batch.nextTick) / period)) * period;
+      e.batch.remaining = e.batch.size;
+    }
     let busy = false;
     if (state.rules.advanced === true && plannedStop(e, data.tickRate)) {
       e.status = 'idle';
@@ -1974,7 +2057,7 @@ export function kpis(state: GameState, data: GameData): Kpis {
 /** FNV-1a hash of the serialised state, used to detect client/server divergence. */
 export function checksum(state: GameState): string {
   // Read-only replay metadata is independent of simulation state.
-  const { replay, ...simulation } = state;
+  const { replay, roundTrace, ...simulation } = state as GameState & { roundTrace?: unknown };
   const str = JSON.stringify(simulation);
   let h = 0x811c9dc5;
   for (let i = 0; i < str.length; i++) {

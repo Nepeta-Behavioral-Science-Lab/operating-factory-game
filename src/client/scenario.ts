@@ -6,12 +6,12 @@ import { tr, safe } from './ops-common';
 // Initial host form only. Existing competitions keep their own rules, including
 // an intentionally absent target, seed or capital limit.
 export const DEFAULT_COMPETITION = {
-  durationSec: 10 * 60,
+  durationSec: 10 * 60, preparationSec: 120,
   assistance: 'standard',
   scoring: 'efficiency',
   challenge: { item: 'steel_sheet', quantity: 160, minQuality: 100 },
   startTier: 1, maxTier: 1, expansion: false, defectRate: 0, creditLimit: 0,
-  scenario: { capitalBudget: 400, seed: 7 },
+  scenario: { capitalBudget: 500, seed: 7 },
 } satisfies Partial<RoomInfo>;
 
 export const advancedTitle = () => tr('Advanced operations','進階作業管理');

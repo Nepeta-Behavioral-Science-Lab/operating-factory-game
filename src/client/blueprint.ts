@@ -5,7 +5,9 @@ import {
 } from '../engine';
 
 type Piece = Pick<Entity, 'type' | 'x' | 'y' | 'dir' | 'recipe' | 'bufferCap' | 'rateLimit' |
-  'outSides' | 'outPorts' | 'mode' | 'filter' | 'off' | 'kanbanCards' | 'express'>;
+  'outSides' | 'outPorts' | 'mode' | 'filter' | 'off' | 'kanbanCards' | 'express'> & {
+    batch?: Pick<NonNullable<Entity['batch']>, 'size' | 'intervalSec'>;
+  };
 export type Blueprint = { pieces: Piece[]; cost: number };
 
 export function copyBlueprint(s: GameState, d: GameData, selected: Entity[]): Blueprint {
@@ -13,6 +15,7 @@ export function copyBlueprint(s: GameState, d: GameData, selected: Entity[]): Bl
   const top = Math.min(...selected.map(e => e.y));
   const pieces = selected.map<Piece>(e => ({
     type: e.type, x: e.x - left, y: e.y - top, dir: e.dir, recipe: e.recipe,
+    ...(e.batch && { batch: { size: e.batch.size, intervalSec: e.batch.intervalSec } }),
     bufferCap: e.bufferCap, rateLimit: e.rateLimit, outSides: e.outSides, outPorts: e.outPorts,
     mode: e.mode, filter: e.filter, off: e.off, kanbanCards: e.kanbanCards, express: e.express,
   }));
@@ -27,7 +30,8 @@ function settings(d: GameData, p: Piece, { id, x, y }: Entity): Action[] {
   if (kind === 'purchaser' && p.recipe) list.push({ type: 'setPurchase', ...pos, item: p.recipe });
   if (kind === 'splitter' || kind === 'merger') list.push({ type: 'setRoute', ...pos, mode: p.mode, filter: p.filter });
   if (p.bufferCap !== null) list.push({ type: 'setBufferCap', ...pos, cap: p.bufferCap });
-  if (p.rateLimit !== null) list.push({ type: 'setRate', ...pos, perMin: p.rateLimit });
+  if (p.batch) list.push({ type: 'setBatch', id, ...pos, size: p.batch.size, intervalSec: p.batch.intervalSec });
+  else if (p.rateLimit !== null) list.push({ type: 'setRate', ...pos, perMin: p.rateLimit });
   if (p.kanbanCards || p.express) list.push({ type: 'setSupply', id, ...pos, cards: p.kanbanCards ?? null, express: !!p.express });
   if (p.outPorts !== null) list.push({ type: 'setPorts', ...pos, ports: p.outPorts });
   else if (p.outSides !== 1) list.push({ type: 'setOutputs', ...pos, sides: p.outSides });

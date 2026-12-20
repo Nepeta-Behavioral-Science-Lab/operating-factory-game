@@ -1,4 +1,4 @@
-import { DEFAULT_DATA as data, floorAt, sampleFlow, type GameState, type FlowSample } from '../engine';
+import { DEFAULT_DATA as data, sampleFlow, type GameState, type FlowSample } from '../engine';
 import { replayLayout, type Decision } from '../engine/replay';
 import { itemName, machineName, recipeName, researchName, t } from './i18n';
 import { tr, safe } from './ops-common';
@@ -6,11 +6,12 @@ import { layoutDrawing } from './winning-plan';
 
 const time = (tick: number) => (tick / data.tickRate).toFixed(1) + tr(' s', ' 秒');
 
-function description(s: GameState, [,kind,value,pieces]: Decision) {
+export function decisionLabel(floors: GameState['floors'], [,kind,value,pieces]: Decision) {
   const labels: Record<string,string> = {
     place: tr('Install','安裝'), remove: tr('Remove','移除'), sell: tr('Sell','出售'), undoSell: tr('Undo sale','復原出售'),
     rotate: tr('Rotate','旋轉'), sixSigma: tr('Six Sigma','六標準差'), upgrade: tr('Upgrade','升級'), service: tr('Maintenance','預防保養'),
     setRecipe: tr('Recipe','配方'), setBufferCap: tr('Buffer','緩衝容量'), setRate: tr('Release rate','投料率'),
+    setBatch: tr('Batch release','批次投料'),
     setStaff: tr('Assign staff','人員配置'), setConwip: tr('WIP limit','在製品上限'), setSupply: tr('Cards (+ express)','看板數（+ 快送）'),
     setPower: tr('Power','電源'), setOutputs: tr('Output sides','出料方向'), setPorts: tr('Output ports','出料口'),
     setRoute: tr('Routing','分流規則'), setPurchase: tr('Purchase','採購'), research: tr('Research','研發'),
@@ -20,11 +21,17 @@ function description(s: GameState, [,kind,value,pieces]: Decision) {
   if (pieces.length > 1) details.push(String(pieces.length) + tr(' stations',' 台設備'));
   else if (pieces.length) {
     const [type,x,y,,level] = pieces[0];
-    const f = floorAt(s,y);
+    const f = floors.find(f => y >= f.y0 && y < f.y0 + f.height);
     details.push(machineName(type) + (f ? ` ${f.id}F (${x+1}, ${y-f.y0+1})` : ''));
     if (kind === 'upgrade') details.push(tr('Level ','等級 ') + level);
   }
   if (kind === 'setPower' || kind === 'setStaff') details.push(value === '1' ? tr('On','啟用') : tr('Off','停用'));
+  else if (kind === 'setBatch') {
+    const [size, seconds] = value.split('/');
+    details.push(size ? tr(size + ' every ' + seconds + ' s', '每 ' + seconds + ' 秒 ' + size + ' 件') : tr('Off', '停用'));
+  }
+  else if (kind === 'setRate') details.push(value === '∞' ? tr('Full speed', '全速') : value + t('perMin'));
+  else if (kind === 'setBufferCap') details.push(value || tr('Default','預設'));
   else if (kind === 'setConwip') details.push(value || '∞');
   else if (kind === 'setRecipe') details.push(recipeName(value));
   else if (kind === 'research') details.push(researchName(value));
@@ -51,7 +58,7 @@ export function mountReplay(root: HTMLElement, s: GameState) {
   function through(tick: number) {
     while (count < decisions.length && decisions[count][0] < tick) {
       const decision = decisions[count++];
-      const label = description(s,decision);
+      const label = decisionLabel(s.floors, decision);
       jumps.push(`<option value="${frames.length}">${time(decision[0])} · ${label}</option>`);
       frames.push({tick:decision[0],count,label,sample});
     }
