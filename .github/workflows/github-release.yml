@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Latest public tag matching the first CHANGELOG.md heading (for example v0.1.8)
+        description: Latest public tag matching the first CHANGELOG.md heading (for example v0.1.9)
         required: true
   push:
     branches: [main]
