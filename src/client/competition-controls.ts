@@ -23,15 +23,31 @@ export function batchControls(e: Entity) {
 export function targetGap(row: BoardRow, target: Challenge, final: boolean) {
   const sold = row.manufacturedSold ?? 0;
   const gap = Math.max(0, target.quantity - sold);
-  const quality = row.qualityPct !== undefined && row.qualityPct < target.minQuality;
+  const below = row.qualityPct !== undefined && row.qualityPct < target.minQuality;
+  const needed = row.additionalGoodRequired;
+  const impossible = needed === null || (target.minQuality === 100 && below);
   const messages: string[] = [];
-  if (gap) messages.push(final ? tr(`Short by ${gap}`, `差 ${gap} 件`) : tr(`${gap} more good units needed`, `還需 ${gap} 件良品`));
-  if (quality) messages.push(tr('Below required acceptance', '交貨良率未達標'));
+  if (below && needed !== null) messages.push(tr('Below required acceptance', '交貨良率未達標'));
+  if (impossible) {
+    messages.push(final
+      ? tr('A return ruled out 100% acceptance this round', '本回合已有退貨，無法達到 100% 交貨良率')
+      : tr('After a return, 100% acceptance is unreachable this round', '已有退貨，本回合無法再達到 100% 交貨良率'));
+  }
+  if (needed != null && needed > 0) {
+    const units = needed === 1 ? 'good unit' : 'good units';
+    messages.push(final
+      ? tr(`Short by ${needed} ${units} assuming no further returns`, `若不再退貨，仍差 ${needed} 件良品才達標`)
+      : tr(`${needed} more ${units} needed if there are no further returns`, `若不再退貨，還需 ${needed} 件良品才達標`));
+  } else if (needed === undefined) {
+    // Legacy standings only include a percentage. Never infer counts from a rounded rate.
+    if (gap) messages.push(final ? tr(`Short by ${gap} on quantity`, `數量差 ${gap} 件`)
+      : tr(`${gap} more good ${gap === 1 ? 'unit' : 'units'} for quantity alone`, `僅就數量而言還需 ${gap} 件良品`));
+  }
   if (!messages.length) {
     messages.push(row.score != null ? tr('Qualified','已達標') : tr('Check scoring requirements','請確認計分條件'));
   }
   return `<div class="target-gap"><progress max="${target.quantity}" value="${Math.min(sold, target.quantity)}" aria-label="${tr('Good deliveries','良品交貨量')}"></progress>
-    <span class="${row.score != null ? 'pos' : 'muted'}">${messages.join(' · ')}</span></div>`;
+    <span class="${impossible ? 'warn' : row.score != null ? 'pos' : 'muted'}">${messages.join(' · ')}</span></div>`;
 }
 
 // Preserve the order visible on the server even if two ratios round to the same value.

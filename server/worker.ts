@@ -1,3 +1,4 @@
+import { topRows } from './series';
 // Cloudflare Worker entry: serves the game files and the competition API.
 // Each competition room is one Durable Object, addressed by its room code.
 //
@@ -8,18 +9,31 @@
 //   GET  /api/rooms/:code/results.csv?key=...   results for the host
 
 import { Campaign } from './campaign';
+import { SnapshotSync, type SyncBatch } from './sync';
 export { Campaign };
+import { compactSnapshot, readSnapshot } from '../src/shared/grid-sync';
 import { DurableObject } from 'cloudflare:workers';
-import { CREDIT_LIMIT_CHOICES, DEFAULT_CREDIT_LIMIT, DEFAULT_DATA, DEFAULT_DEFECT_RATE, DEFECT_RATE_CHOICES, EXPANSION_PRESETS, deserialize, expansionLayoutError, maxStartTier, serialize, type Action, type ExpansionLayout } from '../src/engine';
+import { CREDIT_LIMIT_CHOICES, DEFAULT_CREDIT_LIMIT, DEFAULT_DATA, DEFAULT_DEFECT_RATE, DEFECT_RATE_CHOICES, EXPANSION_PRESETS, expansionLayoutError, maxStartTier, serialize, STALE_TARGET, type Action, type ExpansionLayout } from '../src/engine';
 import {
-  SCORING_MODES, challengeError, scenarioError, CODE_ALPHABET, CODE_LENGTH, MAX_DURATION_MIN, MIN_DURATION_MIN, MAX_PREPARATION_MIN, cancellationError, deliveryItems, deliveryMissionError, normaliseCode, teamSettingsError, MAX_CAMPAIGN_PLAYERS, MAX_CAMPAIGN_TEAMS, MAX_TEAM_SIZE, TICK_MS, isCampaignCode,
+  SCORING_MODES, automatedProductionError, automationLocked, challengeError, scenarioError, CODE_ALPHABET, CODE_LENGTH, MAX_DURATION_MIN, MIN_DURATION_MIN, MAX_PREPARATION_MIN, cancellationError, deliveryItems, deliveryMissionError, normaliseCode, teamSettingsError, MAX_CAMPAIGN_PLAYERS, MAX_CAMPAIGN_TEAMS, MAX_TEAM_SIZE, TICK_MS, isCampaignCode,
   type BoardRow, type CampaignStandings, type ClientMsg, type CreateRoomRequest, type JoinResponse, type RoomInfo, type DeliveryMission, type ServerMsg,
 } from '../src/shared/protocol';
-import { MAPS, RoomCore, randomId, resultsCsv, studentRows, type PlayerRec, type RoomMeta, type TeamRec } from './room-core';
+import { AUTOMATED_ERROR, MAPS, RoomCore, randomId, resultsCsv, studentRows, type PlayerRec, type RoomMeta, type TeamRec } from './room-core';
+import {
+  ARCHIVE_ERROR, cleanReason, competitionFormatError, formalFormat, journalCsv, journalView, noteArchiveFailure, readJournal, recordEvent, snapshotTop,
+  type AuditAction, type Journal,
+} from './governance';
 
 /** Team settings of a new room, as stored in its metadata. */
 export interface RoomSettings {
+  rounds?: CreateRoomRequest['rounds'];
+  /** Formal or tournament. Missing means classroom. */
+  competitionFormat?: RoomInfo['competitionFormat'];
   preparationSec?: number;
+  /** Close new seats at the scheduled production start. Existing seats may always reconnect. */
+  lockEnrollment?: boolean;
+  /** Students only prepare; production runs hands-off. Missing means off. */
+  automatedProduction?: boolean;
   scenario?: CreateRoomRequest['scenario'];
   assistance?: CreateRoomRequest['assistance'];
   mission?: DeliveryMission;
@@ -36,6 +50,9 @@ export interface RoomSettings {
   /** Missing in campaigns made before credit: no credit. */
   creditLimit?: number;
 }
+
+/** One heat's connection counts. Older heats lack the RPC; the coordinator then reports them as unknown. */
+export interface HeatPresence { enrolled: number; online: number; round: number; attempt: number }
 
 export interface Env {
   ROOM: DurableObjectNamespace<Room>;
@@ -78,16 +95,30 @@ export default {
       if (!(durationMin >= MIN_DURATION_MIN && durationMin <= MAX_DURATION_MIN)) {
         return json({ error: `Duration must be ${MIN_DURATION_MIN} to ${MAX_DURATION_MIN} minutes.` }, 400);
       }
+      if (body.lockEnrollment !== undefined && typeof body.lockEnrollment !== 'boolean') {
+        return json({ error: 'Invalid enrollment setting.' }, 400);
+      }
+      if (body.rounds !== undefined && ![1, 3, 5].includes(body.rounds)) return json({ error: 'Choose 1, 3 or 5 rounds.' }, 400);
+      const formatErr = competitionFormatError(body.competitionFormat, body.rounds);
+      if (formatErr) return json({ error: formatErr }, 400);
+      const competitionFormat = formalFormat(body.competitionFormat);
       const { preparationSec } = body;
       if (preparationSec !== undefined && (!Number.isInteger(preparationSec) || preparationSec < 0 ||
           preparationSec > MAX_PREPARATION_MIN * 60 || preparationSec % 60 !== 0)) {
         return json({ error: `Preparation must be 0 to ${MAX_PREPARATION_MIN} whole minutes.` }, 400);
       }
+      const automationErr = automatedProductionError(body.automatedProduction, preparationSec);
+      if (automationErr) return json({ error: automationErr }, 400);
+      const automatedProduction = body.automatedProduction === true;
       const title = String(body.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 60) || 'Factory competition';
       const highestTier = maxStartTier(MAPS[Object.keys(MAPS)[0]], DEFAULT_DATA);
       const maxTier = body.maxTier ?? highestTier;
       const teams: RoomSettings = {
-        preparationSec,
+        rounds: body.rounds, preparationSec,
+        // Formal formats fix the roster at production. Existing seats may always reconnect.
+        lockEnrollment: competitionFormat || automatedProduction ? true : body.lockEnrollment,
+        ...(competitionFormat && { competitionFormat }),
+        ...(automatedProduction && { automatedProduction }),
         scenario: body.scenario,
         assistance: body.assistance ?? 'standard',
         scoring: body.mission ? undefined : body.scoring,
@@ -155,14 +186,14 @@ export default {
       return json({ error: 'Could not create a room. Please try again.' }, 503);
     }
 
-    const campaignRoute = /^\/api\/campaigns\/([A-Za-z0-9]+)\/(?:info|join|board|start|pause|resume|end|cancel|results\.csv)$/.exec(url.pathname);
+    const campaignRoute = /^\/api\/campaigns\/([A-Za-z0-9]+)\/(?:info|join|board|start|next|pause|resume|end|cancel|restart|release|history|history\.csv|results\.csv)$/.exec(url.pathname);
     if (campaignRoute) {
       const code = campaignRoute[1].toUpperCase();
       if (!isCampaignCode(code)) return json({ error: 'Campaign not found.' }, 404);
       return env.CAMPAIGN.get(env.CAMPAIGN.idFromName(code)).fetch(req);
     }
 
-    const m = /^\/api\/rooms\/([A-Za-z0-9]+)\/(info|join|ws|cancel|results\.csv)$/.exec(url.pathname);
+    const m = /^\/api\/rooms\/([A-Za-z0-9]+)\/(info|join|ws|cancel|history|history\.csv|results\.csv)$/.exec(url.pathname);
     if (!m) return json({ error: 'Not found.' }, 404);
     const code = normaliseCode(m[1]);
     if (code.length !== CODE_LENGTH) return json({ error: 'Room not found.' }, 404);
@@ -175,20 +206,66 @@ export default {
 const TICK_ALARM_MS = 5000;
 /** Every this many alarms, each player also gets a full snapshot to correct any drift. */
 const SNAPSHOT_EVERY = 12;
+/** Periodic saves store only the room's latest tick. Simulation is deterministic, so a restart
+ *  replays an untouched factory from its stored state. Each factory is stored again once it is
+ *  this many ticks (30 s of simulation) behind, which bounds that replay. */
+const CHECKPOINT_TICKS = 30_000 / TICK_MS;
 /** In a team competition, members get the shared factory this long after a teammate's action
  *  (several quick actions, such as a conveyor drag, share one snapshot). */
-const TEAM_SYNC_MS = 150;
+const TEAM_SYNC_MS = 35;
+
+/** Fixed when the socket is accepted. */
+type Attachment = { role: 'host' | 'player'; id?: string; delta?: true | 2 };
 
 export class Room extends DurableObject<Env> {
   private core: RoomCore | null = null;
   private loading?: Promise<void>;
   private alarmCount = 0;
+  private refreshTeamsOnAlarm = false;
   private finalSavePending = false;
   private campaignStartPending = false;
   private standings?: CampaignStandings;
   /** Team factories waiting to be sent to their members after an action. */
   private teamSyncPending = new Set<string>();
   private teamSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Decoded socket attachments. They never change after acceptance; hibernation starts a new instance. */
+  private attachments = new WeakMap<WebSocket, Attachment | null>();
+  /** Incremental snapshot baselines of sockets that negotiated them. */
+  private sync = new SnapshotSync();
+  private journal?: Journal;
+  /** The metadata as last stored by save or checkpoint. */
+  private storedMeta = '';
+
+  /** Audit trail and round snapshots for grading and disputes. Never blocks gameplay,
+   *  but a failed write is kept as an issue and the instructor is told. */
+  private record(action: AuditAction, detail?: string, snapshot?: 'completed' | 'voided') {
+    const core = this.core!;
+    if (core.meta.campaignCode) return;
+    const kv = this.ctx.storage.kv;
+    const m = core.meta;
+    const event = { at: Date.now(), action, round: m.round ?? 1, attempt: m.attempt ?? 0, roundAttempt: core.roundAttempt, ...(detail && { detail }) };
+    let ok = false;
+    try {
+      const journal = this.journal ??= readJournal(kv);
+      ok = recordEvent(kv, journal, event, snapshot && m.startedAt ? () => {
+        if (m.status === 'running') core.advanceAll(Date.now());
+        const rows = core.leaderboard();
+        return {
+          record: { seed: m.scenario?.seed ?? m.seed, startedAt: m.startedAt, endedAt: m.endedAt || Date.now(),
+            outcome: snapshot, factories: rows.length, top: snapshotTop(rows) },
+          csv: resultsCsv(core, rows),
+        };
+      } : undefined);
+    } catch {
+      noteArchiveFailure(kv, { ...event, part: 'journal' }, this.journal);
+    }
+    if (!ok) for (const ws of this.ctx.getWebSockets('host')) this.send(ws, { t: 'error', message: ARCHIVE_ERROR });
+  }
+
+  /** Formal standalone rooms tell players whether the instructor dashboard is connected. */
+  private hostOnline(except?: WebSocket) {
+    return this.ctx.getWebSockets('host').some(ws => ws !== except);
+  }
 
   /** Create the room. Returns null if the code is already in use. */
   async init(code: string, title: string, durationSec: number, teams?: RoomSettings): Promise<{ code: string; hostKey: string } | null> {
@@ -202,7 +279,10 @@ export class Room extends DurableObject<Env> {
     const now = Date.now();
     const meta: RoomMeta = {
       code, title, hostKey: randomId(24), mapId: Object.keys(MAPS)[0], durationSec,
-      preparationSec: teams?.preparationSec,
+      rounds: teams?.rounds, round: (teams?.rounds ?? 1) > 1 ? 1 : undefined,
+      ...(teams?.competitionFormat && { competitionFormat: teams.competitionFormat }),
+      preparationSec: teams?.preparationSec, lockEnrollment: teams?.lockEnrollment,
+      ...(teams?.automatedProduction && { automatedProduction: true }),
       assistance: teams?.assistance ?? 'standard',
       mission: teams?.mission,
       scoring: teams?.scoring,
@@ -248,28 +328,79 @@ export class Room extends DurableObject<Env> {
     const keys = factories.map((id) => `s:${id}`);
     for (let i = 0; i < keys.length; i += 128) {
       const got = await this.ctx.storage.get<string>(keys.slice(i, i + 128));
-      for (const [k, v] of got) core.states.set(k.slice(2), deserialize(v));
+      for (const [k, v] of got) core.states.set(k.slice(2), readSnapshot(v));
     }
-    if (meta.campaignCode) this.standings = await this.ctx.storage.get<CampaignStandings>('standings');
+    for (const [id, s] of core.states) core.savedTicks.set(id, s.tick);
+    // Replay untouched factories to the latest tick any board or player saw. Never rewinds.
+    if (meta.observedTick) for (const id of core.states.keys()) core.advance(id, meta.observedTick);
+    if (meta.campaignCode) {
+      const saved = await this.ctx.storage.get<CampaignStandings>('standings');
+      if ((saved?.round ?? 1) === (meta.round ?? 1) && (saved?.attempt ?? 0) === (meta.attempt ?? 0)) {
+        this.standings = saved;
+        // Older workers wrote the approved board before its release flag. Repair an interrupted write.
+        if (saved?.final && meta.competitionFormat && !meta.resultsReleased && meta.status === 'ended') {
+          meta.resultsReleased = true;
+          this.ctx.storage.kv.put('meta', meta);
+        }
+      }
+    }
     this.core = core;
+    this.storedMeta = JSON.stringify(meta);
+    // A restart can lose the short broadcast timer after a successful save.
+    // Refresh surviving teammates on the first alarm, even if production is paused.
+    this.refreshTeamsOnAlarm = core.teamMode && meta.status === 'running';
   }
 
+  // Storage keeps the complete factory, including scoring and review history. Compact
+  // only the five grids. readSnapshot also accepts pre-upgrade full-grid records.
   private save(roster = false) {
+    this.write([...this.core!.dirty], roster);
+  }
+
+  /** Periodic save: the latest tick, edited factories and factories a full checkpoint behind.
+   *  Untouched factories are replayed after a restart, so most alarms store one row. */
+  private checkpoint() {
+    const core = this.core!;
+    this.observe();
+    const tick = core.meta.observedTick ?? 0;
+    const due = [...core.dirty].filter(id => core.edited.has(id) || tick - (core.savedTicks.get(id) ?? -Infinity) >= CHECKPOINT_TICKS);
+    if (due.length || JSON.stringify(core.meta) !== this.storedMeta) this.write(due);
+  }
+
+  /** Record the latest simulated tick, which a restart must not lose. */
+  private observe() {
+    const core = this.core!;
+    const tick = core.meta.status === 'lobby' ? 0 : core.latestTick;
+    if (tick > 0) core.meta.observedTick = tick;
+    else delete core.meta.observedTick;
+  }
+
+  private write(factories: string[], roster = false) {
     const core = this.core!;
     const storage = this.ctx.storage;
-    // The room status, delivery counts and first finish ticks must survive as one checkpoint.
+    this.observe();
+    const meta = JSON.stringify(core.meta);
+    const written: [string, number][] = [];
+    // The room status, latest tick, delivery counts and first finish ticks must survive as one checkpoint.
     storage.transactionSync(() => {
       storage.kv.put('meta', core.meta);
       if (roster) {
         storage.kv.put('players', [...core.players.values()]);
         storage.kv.put('teams', [...core.teams.values()]);
       }
-      for (const id of core.dirty) {
+      for (const id of factories) {
         const state = core.states.get(id);
-        if (state) storage.kv.put(`s:${id}`, serialize(state));
+        if (!state) continue;
+        storage.kv.put(`s:${id}`, compactSnapshot(state));
+        written.push([id, state.tick]);
       }
     });
-    core.dirty.clear();
+    this.storedMeta = meta;
+    for (const id of factories) {
+      core.dirty.delete(id);
+      core.edited.delete(id);
+    }
+    for (const [id, tick] of written) core.savedTicks.set(id, tick);
   }
 
   /** A belt drag can generate many actions. Persist just the changed factory before each acknowledgement. */
@@ -278,16 +409,21 @@ export class Room extends DurableObject<Env> {
     const key = `s:${factory}`;
     const kv = this.ctx.storage.kv;
     try {
-      kv.put(key, serialize(core.states.get(factory)!));
+      const state = core.states.get(factory)!;
+      kv.put(key, compactSnapshot(state));
       core.dirty.delete(factory);
+      core.edited.delete(factory);
+      core.savedTicks.set(factory, state.tick);
       return true;
     } catch {
+      // The stored state replaces any unsaved edit, including the rejected one.
+      core.edited.delete(factory);
       // Restore the last accepted action and replay only elapsed simulation time.
       // A retry or the next alarm must never commit the rejected change.
       try {
         const saved = kv.get<string>(key);
         if (!saved) throw new Error('Missing factory checkpoint.');
-        core.states.set(factory, deserialize(saved));
+        core.states.set(factory, readSnapshot(saved));
         core.advance(factory, tick);
       } catch {
         this.ctx.abort('Unable to recover the factory checkpoint.');
@@ -328,18 +464,35 @@ export class Room extends DurableObject<Env> {
     this.save(true);
     if (team) {
       for (const ws of this.ctx.getWebSockets('player')) {
-        const id = (ws.deserializeAttachment() as { id: string }).id;
+        const id = this.playerOf(ws);
         if (core.players.get(id)?.team === team.id) this.send(ws, { t: 'room', room: this.playerInfo(id), serverTime: Date.now() });
       }
     }
     return { playerId: result.player.id, token: result.player.token };
   }
 
-  async campaignClock(code: string, startedAt: number, endedAt: number, pausedAt?: number, revision = 0): Promise<void> {
+  async campaignClock(code: string, startedAt: number, endedAt: number, pausedAt?: number, revision = 0,
+    series?: { round?: number; seed: number; attempt?: number; attemptBase?: number }): Promise<void> {
     const core = await this.campaignCore(code);
     if (core.meta.status === 'cancelled') return;
     // A slower RPC from a previous board refresh must not undo a newer host command.
     if (revision < (core.meta.clockRevision ?? 0)) return;
+    if (series && (series.round ?? 1) > (core.meta.round ?? 1)) {
+      core.resetRound(series.round, series.seed);
+      this.sync.reset();
+      if (series.attempt !== undefined) core.meta.attempt = series.attempt;
+      // The replay token never decreases. Only the displayed attempt restarts with the round.
+      if (series.attemptBase) core.meta.attemptBase = series.attemptBase;
+      else delete core.meta.attemptBase;
+      this.standings = undefined;
+      this.finalSavePending = false;
+    } else if (series && (series.round ?? 1) === (core.meta.round ?? 1) && (series.attempt ?? 0) > (core.meta.attempt ?? 0)) {
+      // The coordinator voided this round. Replay it with the same seats and seed.
+      core.voidAttempt(series.round, series.seed, series.attempt);
+      this.sync.reset();
+      this.standings = undefined;
+      this.finalSavePending = false;
+    }
     if (revision > (core.meta.clockRevision ?? 0) && core.meta.status !== 'ended') {
       core.meta.clockRevision = revision;
       core.meta.startedAt = startedAt;
@@ -361,8 +514,9 @@ export class Room extends DurableObject<Env> {
       if (!this.campaignStartPending) return;
       this.campaignStartPending = false;
       this.broadcastRoom();
-      for (const ws of this.ctx.getWebSockets('player')) this.sendSnapshot(ws, (ws.deserializeAttachment() as { id: string }).id);
+      for (const ws of this.ctx.getWebSockets('player')) this.sendSnapshot(ws, this.playerOf(ws));
     }
+    if (revision !== (core.meta.clockRevision ?? 0)) return;
     if (endedAt && (core.meta.status !== 'ended' || this.finalSavePending)) await this.finish(endedAt);
   }
 
@@ -371,8 +525,10 @@ export class Room extends DurableObject<Env> {
     await this.cancelRoom(cancelledAt);
   }
 
-  async campaignFreeze(code: string, requestedEnd: number): Promise<number> {
+  async campaignFreeze(code: string, requestedEnd: number, attempt?: number): Promise<number> {
     const core = await this.campaignCore(code);
+    // A fence from a voided attempt must not stop the replayed round.
+    if (attempt !== undefined && attempt !== (core.meta.attempt ?? 0)) return requestedEnd;
     if (core.meta.status === 'ended' || core.meta.status === 'cancelled') return core.meta.endedAt;
     if (core.meta.frozenAt !== undefined) {
       this.save();
@@ -388,6 +544,14 @@ export class Room extends DurableObject<Env> {
     return core.meta.frozenAt;
   }
 
+  /** Aggregate connection counts for the coordinator's host-only health panel. No names or ids. */
+  async campaignPresence(code: string): Promise<HeatPresence> {
+    const core = await this.campaignCore(code);
+    let online = 0;
+    for (const id of this.onlinePlayers()) if (core.players.has(id)) online++;
+    return { enrolled: core.players.size, online, round: core.meta.round ?? 1, attempt: core.meta.attempt ?? 0 };
+  }
+
   async campaignBoard(code: string, asOf = Date.now()): Promise<BoardRow[]> {
     const core = await this.campaignCore(code);
     if (core.meta.status === 'cancelled') return [];
@@ -399,7 +563,7 @@ export class Room extends DurableObject<Env> {
         if (state.tick > 0) sample = Math.max(sample, core.meta.startedAt + state.tick * TICK_MS);
       }
       core.advanceAll(sample);
-      this.save();
+      this.checkpoint();
     }
     return core.leaderboard();
   }
@@ -407,12 +571,26 @@ export class Room extends DurableObject<Env> {
   async campaignStandings(update: CampaignStandings): Promise<void> {
     const core = await this.campaignCore(update.code);
     if (core.meta.status === 'cancelled') return;
+    if ((update.round ?? 1) !== (core.meta.round ?? 1) || (update.attempt ?? 0) !== (core.meta.attempt ?? 0)) return;
     // A late live update or retried RPC must never replace a newer board or a recorded final.
     if (this.standings && (this.standings.final || (!update.final && this.standings.asOf >= update.asOf))) return;
-    this.ctx.storage.kv.put('standings', update);
+    // Only acknowledge an approved final after both records commit. Failed writes must
+    // leave the prior in-memory board intact so a retry can still notify the students.
+    const storage = this.ctx.storage;
+    const release = update.final && core.meta.competitionFormat && !core.meta.resultsReleased;
+    if (release) {
+      storage.transactionSync(() => {
+        storage.kv.put('standings', update);
+        storage.kv.put('meta', { ...core.meta, resultsReleased: true });
+      });
+      core.meta.resultsReleased = true;
+    } else {
+      storage.kv.put('standings', update);
+    }
     this.standings = update;
+    if (release) this.broadcastRoom();
     for (const ws of this.ctx.getWebSockets('player')) {
-      this.sendCampaignBoard(ws, (ws.deserializeAttachment() as { id: string }).id);
+      this.sendCampaignBoard(ws, this.playerOf(ws));
     }
   }
 
@@ -424,14 +602,14 @@ export class Room extends DurableObject<Env> {
     const team = factory && core.teams.get(factory);
     const globalId = team ? `T${team.no + (core.meta.teamOffset ?? 0)}` : `${core.meta.code}:${id}`;
     this.send(ws, {
-      t: 'board', campaignCode: board.code, serverTime: board.asOf, final: board.final,
+      t: 'board', round: board.round, ...(board.attempt && { attempt: board.attempt }), campaignCode: board.code, serverTime: board.asOf, final: board.final,
       total: board.total, rows: board.top, you: board.own.find(row => row.id === globalId),
     });
   }
 
-  private playerInfo(id: string): RoomInfo {
+  private playerInfo(id: string, except?: WebSocket): RoomInfo {
     const core = this.core!;
-    if (!core.meta.campaignCode) return core.infoFor(id);
+    if (!core.meta.campaignCode) return this.withHostState(core.infoFor(id), except);
     const info = core.info(false);
     const team = core.teams.get(core.players.get(id)?.team ?? '');
     info.yourTeam = team?.id;
@@ -454,31 +632,50 @@ export class Room extends DurableObject<Env> {
   private onlinePlayers(): Set<string> {
     const set = new Set<string>();
     for (const ws of this.ctx.getWebSockets()) {
-      const a = ws.deserializeAttachment() as { role: string; id?: string } | null;
+      const a = this.attachment(ws);
       if (a?.role === 'player' && a.id) set.add(a.id);
     }
     return set;
   }
 
-  private send(ws: WebSocket, msg: ServerMsg) {
+  private send(ws: WebSocket, msg: ServerMsg | string) {
     try {
-      ws.send(JSON.stringify(msg));
+      ws.send(typeof msg === 'string' ? msg : JSON.stringify(msg));
     } catch {
       /* socket already closed */
     }
   }
 
-  private broadcastRoom() {
+  private withHostState(info: RoomInfo, except?: WebSocket): RoomInfo {
+    if (this.core!.meta.competitionFormat && !this.core!.meta.campaignCode) info.hostOnline = this.hostOnline(except);
+    return info;
+  }
+
+  private broadcastRoom(except?: WebSocket) {
     const core = this.core!;
     const now = Date.now();
     const hostInfo = core.infoFor(undefined, this.onlinePlayers());
     for (const ws of this.ctx.getWebSockets('host')) this.send(ws, { t: 'room', room: hostInfo, serverTime: now });
     // In a team competition each player also learns their own team (and its join code).
-    const shared = core.teamMode ? null : core.info(false);
+    const shared = core.teamMode ? null : this.withHostState(core.info(false), except);
     for (const ws of this.ctx.getWebSockets('player')) {
-      const id = (ws.deserializeAttachment() as { id: string }).id;
-      this.send(ws, { t: 'room', room: shared ?? this.playerInfo(id), serverTime: now });
+      const id = this.playerOf(ws);
+      this.send(ws, { t: 'room', room: shared ?? this.playerInfo(id, except), serverTime: now });
     }
+  }
+
+  private attachment(ws: WebSocket): Attachment | null {
+    let a = this.attachments.get(ws);
+    if (a === undefined) {
+      a = (ws.deserializeAttachment() as Attachment | null) ?? null;
+      this.attachments.set(ws, a);
+    }
+    return a;
+  }
+
+  /** The id of a player socket. */
+  private playerOf(ws: WebSocket): string {
+    return this.attachment(ws)?.id ?? '';
   }
 
   /** Send a team's shared factory to all of its connected members, shortly after a change. */
@@ -491,11 +688,18 @@ export class Room extends DurableObject<Env> {
       this.teamSyncPending.clear();
       const core = this.core;
       if (!core) return;
+      // Serialize each changed factory only once per burst, regardless of team size.
+      const batch = new Map<string, string>();
       for (const ws of this.ctx.getWebSockets('player')) {
-        const id = (ws.deserializeAttachment() as { id: string }).id;
-        if (due.has(core.factoryOf(id) ?? '')) this.sendSnapshot(ws, id);
+        const id = this.playerOf(ws);
+        if (due.has(core.factoryOf(id) ?? '')) this.sendSnapshot(ws, id, batch);
       }
     }, TEAM_SYNC_MS);
+  }
+
+  private sendAllSnapshots() {
+    const batch: SyncBatch = new Map();
+    for (const ws of this.ctx.getWebSockets('player')) this.sendSnapshot(ws, this.playerOf(ws), batch);
   }
 
   private broadcastBoard(withSnapshots = false) {
@@ -503,9 +707,7 @@ export class Room extends DurableObject<Env> {
     if (core.meta.status === 'cancelled') return;
     if (core.meta.campaignCode) {
       // Campaign standings come from the coordinator. Keep periodic team snapshots local.
-      if (withSnapshots) {
-        for (const ws of this.ctx.getWebSockets('player')) this.sendSnapshot(ws, (ws.deserializeAttachment() as { id: string }).id);
-      }
+      if (withSnapshots) this.sendAllSnapshots();
       return;
     }
     // A reconnect can trigger a board between alarms, just after one player has acted.
@@ -513,25 +715,44 @@ export class Room extends DurableObject<Env> {
     if (core.meta.status === 'running') core.advanceAll(now);
     const rows = core.leaderboard();
     const final = core.meta.status === 'ended';
-    const visible = studentRows(rows, final);
-    const top = visible.slice(0, 10);
-    for (const ws of this.ctx.getWebSockets('host')) this.send(ws, { t: 'board', final, rows, total: rows.length, serverTime: now });
+    // Formal formats: until the instructor approves, each player sees only a private provisional row.
+    const held = core.resultsHeld;
+    const tag = { round: core.meta.round, ...(core.meta.attempt && { attempt: core.meta.attempt }) };
+    const visible = studentRows(rows, final && !held);
+    const top = held ? [] : topRows(visible);
+    for (const ws of this.ctx.getWebSockets('host')) this.send(ws, { t: 'board', ...tag, final, rows, total: rows.length, serverTime: now });
     const byId = new Map(visible.map((r) => [r.id, r]));
+    const batch: SyncBatch = new Map();
     for (const ws of this.ctx.getWebSockets('player')) {
-      const a = ws.deserializeAttachment() as { id: string };
-      this.send(ws, { t: 'board', final, rows: top, total: rows.length, you: byId.get(core.factoryOf(a.id) ?? ''), serverTime: now });
-      if (withSnapshots) this.sendSnapshot(ws, a.id);
+      const id = this.playerOf(ws);
+      this.send(ws, { t: 'board', ...tag, final: final && !held, ...(held && { provisional: true }), rows: top, total: rows.length, you: byId.get(core.factoryOf(id) ?? ''), serverTime: now });
+      if (withSnapshots) this.sendSnapshot(ws, id, batch);
     }
   }
 
   /** Send a player the factory they work on (their team's, in a team competition). */
-  private sendSnapshot(ws: WebSocket, playerId: string) {
+  private sendSnapshot(ws: WebSocket, playerId: string, batch?: SyncBatch) {
     const core = this.core!;
     if (core.meta.status === 'cancelled') return;
-    const s = core.states.get(core.factoryOf(playerId) ?? '');
-    if (!s) return;
-    const { deliveredPlan, heldPlan, roundTrace, ...snapshot } = s;
-    this.send(ws, { t: 'snapshot', state: serialize(snapshot), serverTime: Date.now() });
+    const factory = core.factoryOf(playerId) ?? '';
+    const format = this.attachment(ws)?.delta;
+    const compact = format === 2;
+    // A team can contain legacy, full-grid delta and compact delta clients at once.
+    const wireFactory = compact ? 'compact/' + factory : factory;
+    const stateKey = `${compact ? 1 : 0}s\u0000${factory}`;
+    let state = batch?.get(stateKey);
+    if (state === undefined) {
+      const s = core.states.get(factory);
+      if (!s) return;
+      // Only the released review needs lifetime totals. Keep them off the live wire,
+      // including full and compact snapshots sent during an instructor hold.
+      const { deliveredPlan, heldPlan, roundTrace, ...snapshot } = s;
+      const { salesMix, wipStages, retired, ...liveStats } = s.stats;
+      snapshot.stats = liveStats;
+      state = compact ? compactSnapshot(snapshot) : serialize(snapshot);
+      batch?.set(stateKey, state);
+    }
+    this.send(ws, this.sync.message(ws, wireFactory, state, Date.now(), !!format, batch));
   }
 
   private async cancelRoom(now: number) {
@@ -557,6 +778,8 @@ export class Room extends DurableObject<Env> {
     this.finalSavePending = true;
     this.save();
     this.finalSavePending = false;
+    // Also on a retried end after a failed save. The journal ignores a repeated end.
+    this.record('end', undefined, 'completed');
     this.broadcastRoom();
     this.broadcastBoard(true);
   }
@@ -579,10 +802,13 @@ export class Room extends DurableObject<Env> {
       } else {
         if (core.meta.campaignCode) core.advanceAll(now);
         this.alarmCount++;
-        this.broadcastBoard(this.alarmCount % SNAPSHOT_EVERY === 0);
-        this.save();
+        this.broadcastBoard(this.refreshTeamsOnAlarm || this.alarmCount % SNAPSHOT_EVERY === 0);
+        this.checkpoint();
       }
+    } else if (this.refreshTeamsOnAlarm && core.meta.status === 'running') {
+      this.sendAllSnapshots();
     }
+    this.refreshTeamsOnAlarm = false;
     if (core.meta.status === 'running') {
       const endAt = core.meta.startedAt + core.meta.durationSec * 1000;
       const waiting = core.meta.campaignCode || core.meta.pausedAt !== undefined;
@@ -601,20 +827,32 @@ export class Room extends DurableObject<Env> {
 
     if (core.meta.campaignCode && !url.pathname.endsWith('/ws')) return json({ error: 'Use the campaign code.' }, 403);
     if (url.pathname.endsWith('/info') && req.method === 'GET') {
-      const { title, durationSec, preparationSec, mission, scoring, challenge, scenario, startTier, maxTier, status } = core.meta;
-      return json({ title, durationSec, preparationSec, mission, scoring, challenge, scenario, startTier, maxTier, ...(status === 'cancelled' && { status }) });
+      const { title, round, rounds, durationSec, preparationSec, lockEnrollment, automatedProduction, competitionFormat, mission, scoring, challenge, scenario, startTier, maxTier, status } = core.meta;
+      return json({ title, round, rounds, durationSec, preparationSec, lockEnrollment, automatedProduction, competitionFormat, mission, scoring, challenge, scenario, startTier, maxTier, ...(status === 'cancelled' && { status }) });
     }
 
     if (url.pathname.endsWith('/cancel') && req.method === 'POST') {
       if (url.searchParams.get('key') !== core.meta.hostKey) return json({ error: 'Host key required.' }, 403);
-      const body = await req.json().catch(() => null) as { confirmation?: unknown } | null;
-      if (core.meta.status === 'ended') return json({ error: 'This competition has ended.' }, 409);
+      const body = await req.json().catch(() => null) as { confirmation?: unknown; round?: unknown; attempt?: unknown } | null;
       if (core.meta.status !== 'cancelled') {
+        // Evaluate after the body read so a concurrent end, release or next round is seen. Older tabs omit round/attempt.
+        if ((body?.round !== undefined && body.round !== (core.meta.round ?? 1)) ||
+            (body?.attempt !== undefined && body.attempt !== (core.meta.attempt ?? 0))) return json({ error: 'Round changed.' }, 409);
+        const ended = core.endedCancelError();
+        if (ended) return json({ error: ended }, 409);
         const error = cancellationError(core.meta.code, core.meta.status === 'running', body?.confirmation);
         if (error) return json({ error }, 409);
       }
       await this.cancelRoom(Date.now());
+      this.record('cancel');
       return json({ room: core.infoFor(undefined, this.onlinePlayers()) });
+    }
+
+    if ((url.pathname.endsWith('/history') || url.pathname.endsWith('/history.csv')) && req.method === 'GET') {
+      if (url.searchParams.get('key') !== core.meta.hostKey) return json({ error: 'Host key required.' }, 403);
+      const journal = this.journal ??= readJournal(this.ctx.storage.kv);
+      if (url.pathname.endsWith('/history')) return json(journalView(journal));
+      return journalCsv(this.ctx.storage.kv, journal, core.meta.code, url.searchParams.get('n'));
     }
 
     if (url.pathname.endsWith('/join') && req.method === 'POST') {
@@ -659,7 +897,9 @@ export class Room extends DurableObject<Env> {
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       this.ctx.acceptWebSocket(server, [role]);
-      server.serializeAttachment(role === 'host' ? { role } : { role, id });
+      // Only clients that ask for incremental updates get them; older clients keep full snapshots.
+      const delta = url.searchParams.get('delta');
+      server.serializeAttachment(role === 'host' ? { role } : { role, id, ...(delta === '1' && { delta: true }), ...(delta === '2' && { delta: 2 }) });
       this.send(server, { t: 'room', room: role === 'host' ? core.infoFor(undefined, this.onlinePlayers()) : this.playerInfo(id), serverTime: now });
       if (role === 'player') {
         if (core.meta.status !== 'lobby') {
@@ -668,6 +908,8 @@ export class Room extends DurableObject<Env> {
         }
         if (core.meta.campaignCode) this.sendCampaignBoard(server, id);
         else this.broadcastRoom();
+      } else if (core.meta.competitionFormat && !core.meta.campaignCode) {
+        this.broadcastRoom(); // Players see that the instructor is connected again.
       }
       if (!core.meta.campaignCode && core.meta.status !== 'lobby') this.broadcastBoard();
       return new Response(null, { status: 101, webSocket: client });
@@ -679,16 +921,22 @@ export class Room extends DurableObject<Env> {
   async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer) {
     await this.load();
     const core = this.core;
-    if (!core || typeof raw !== 'string' || raw.length > 4096) return;
+    // A rectangular sale can carry up to 400 ID and placement nonce pairs.
+    if (!core || typeof raw !== 'string' || raw.length > 32768) return;
     let msg: ClientMsg;
     try {
       msg = JSON.parse(raw) as ClientMsg;
     } catch {
       return;
     }
-    const a = ws.deserializeAttachment() as { role: 'host' | 'player'; id?: string };
+    const a = this.attachment(ws);
+    if (!a) return;
     const now = Date.now();
-    if (!msg || msg.t === 'ping') return;
+    if (!msg) return;
+    if (msg.t === 'ping') {
+      if (typeof msg.id === 'number' && Number.isSafeInteger(msg.id)) this.send(ws, { t: 'pong', id: msg.id, serverTime: now });
+      return;
+    }
     if (core.meta.status === 'cancelled') {
       if (msg.t === 'act') return this.send(ws, { t: 'ack', seq: msg.seq, ok: false, error: 'This competition was cancelled.', tick: core.clockTick(now) });
       return;
@@ -696,23 +944,65 @@ export class Room extends DurableObject<Env> {
     if (core.meta.campaignCode && (a.role === 'host' || (msg.t !== 'act' && msg.t !== 'sync'))) {
       return this.send(ws, { t: 'error', message: 'Use the campaign dashboard.' });
     }
+    if ((core.meta.rounds ?? 1) > 1 && msg.round !== (core.meta.round ?? 1)) {
+      if (msg.t === 'act') {
+        this.send(ws, { t: 'ack', seq: msg.seq, ok: false, error: 'Round changed.', tick: core.clockTick(now) });
+        return this.sendSnapshot(ws, a.id!);
+      }
+      if (['next', 'pause', 'resume', 'end', 'restartRound', 'releaseResults'].includes(msg.t)) return this.send(ws, { t: 'error', message: 'Round changed.' });
+    }
+    // A voided round invalidates every action predicted against the previous attempt.
+    const attempt = core.meta.attempt ?? 0;
+    if (msg.t === 'act' && (msg.attempt ?? 0) !== attempt) {
+      this.send(ws, { t: 'ack', seq: msg.seq, ok: false, error: 'Round restarted.', tick: core.clockTick(now) });
+      return this.sendSnapshot(ws, a.id!);
+    }
+    if (a.role === 'host' && (msg.attempt ?? 0) !== attempt &&
+        ['next', 'pause', 'resume', 'end', 'restartRound', 'releaseResults'].includes(msg.t)) {
+      return this.send(ws, { t: 'error', message: 'Round changed.' });
+    }
     if (msg.t === 'act' && core.meta.frozenAt !== undefined) {
-      return this.send(ws, { t: 'ack', seq: msg.seq, ok: false, error: 'Time is up.', tick: core.clockTick(now) });
+      return this.send(ws, { t: 'ack', seq: msg.seq, ok: false, error: 'Time is up.', tick: core.clockTick(now), late: 'end' });
     }
 
     if (a.role === 'host') {
-      if (msg.t === 'start') {
-        const err = core.start(now, msg.force === true);
+      if (msg.t === 'start' || msg.t === 'next') {
+        const err = msg.t === 'next' ? core.nextRound(now, msg.round) : core.start(now, msg.force === true);
         if (err) return this.send(ws, { t: 'error', message: err });
+        this.sync.reset();
         this.save();
         await this.saveRoster(); // unassigned players were placed in teams at the start
+        this.record(msg.t);
         await this.ctx.storage.setAlarm(now + TICK_ALARM_MS);
         this.broadcastRoom();
-        for (const p of this.ctx.getWebSockets('player')) this.sendSnapshot(p, (p.deserializeAttachment() as { id: string }).id);
+        for (const p of this.ctx.getWebSockets('player')) this.sendSnapshot(p, this.playerOf(p));
         this.broadcastBoard();
+      } else if (msg.t === 'restartRound') {
+        const err = core.restartError();
+        if (err) return this.send(ws, { t: 'error', message: err });
+        const reason = cleanReason(msg.reason);
+        // Keep the voided attempt re-viewable for disputes before its factories are rebuilt.
+        this.record('void', reason, 'voided');
+        const restartErr = core.restartRound(now);
+        if (restartErr) return this.send(ws, { t: 'error', message: restartErr });
+        this.finalSavePending = false;
+        this.sync.reset();
+        this.save(true);
+        await this.ctx.storage.setAlarm(now + TICK_ALARM_MS);
+        this.broadcastRoom();
+        for (const p of this.ctx.getWebSockets('player')) this.sendSnapshot(p, this.playerOf(p));
+        this.broadcastBoard();
+      } else if (msg.t === 'releaseResults') {
+        const err = core.releaseResults();
+        if (err) return this.send(ws, { t: 'error', message: err });
+        this.save();
+        this.record('release');
+        this.broadcastRoom();
+        this.broadcastBoard(true);
       } else if (msg.t === 'pause' || msg.t === 'resume') {
         const err = core.setPaused(msg.t === 'pause', now);
         if (err) return this.send(ws, { t: 'error', message: err });
+        this.record(msg.t);
         this.save();
         this.broadcastRoom();
         this.broadcastBoard(true);
@@ -737,6 +1027,9 @@ export class Room extends DurableObject<Env> {
 
     const id = a.id!;
     if (msg.t === 'teamComplete') {
+      if (core.meta.status === 'running' && automationLocked(core.meta, now)) {
+        return this.send(ws, { t: 'error', message: AUTOMATED_ERROR });
+      }
       const err = core.setComplete(core.players.get(id)?.team, msg.complete === true);
       if (err) return this.send(ws, { t: 'error', message: err });
       await this.saveTeams();
@@ -751,6 +1044,7 @@ export class Room extends DurableObject<Env> {
       return;
     }
     if (msg.t === 'sync') {
+      if (msg.full === true) this.sync.forget(ws);
       if (core.meta.status !== 'lobby') {
         if (!core.meta.campaignCode || !core.timeUp(now)) core.advance(core.factoryOf(id) ?? '', core.clockTick(now));
         this.sendSnapshot(ws, id);
@@ -761,14 +1055,14 @@ export class Room extends DurableObject<Env> {
     if (msg.t === 'act') {
       if (core.timeUp(now)) {
         if (!core.meta.campaignCode) await this.finish(now);
-        return this.send(ws, { t: 'ack', seq: msg.seq, ok: false, error: 'Time is up.', tick: core.clockTick(now) });
+        return this.send(ws, { t: 'ack', seq: msg.seq, ok: false, error: 'Time is up.', tick: core.clockTick(now), late: 'end' });
       }
       const r = core.act(id, msg.action as Action, msg.tick, now, msg.preparing === true);
       if (r.ok && r.factory && !this.saveAction(r.factory, r.tick)) {
         return this.send(ws, { t: 'ack', seq: msg.seq, ok: false, error: 'The change could not be saved. Please try again.', tick: r.tick });
       }
-      this.send(ws, { t: 'ack', seq: msg.seq, ok: r.ok, error: r.error, tick: r.tick });
-      if (!r.ok && msg.preparing) this.sendSnapshot(ws, id);
+      this.send(ws, { t: 'ack', seq: msg.seq, ok: r.ok, error: r.error, tick: r.tick, ...(r.nonce && { nonce: r.nonce }), ...(r.late && { late: r.late }) });
+      if (!r.ok && (msg.preparing || r.error === STALE_TARGET)) this.sendSnapshot(ws, id);
       // Teammates (and the sender, whose view may have missed a teammate's change) get the shared factory.
       if (r.ok && r.factory && core.teamMode) this.queueTeamSync(r.factory);
     }
@@ -777,7 +1071,9 @@ export class Room extends DurableObject<Env> {
   async webSocketClose(ws: WebSocket, code: number, reason: string) {
     // A hibernating Durable Object must acknowledge the peer's close frame.
     ws.close(code === 1005 || code === 1006 ? 1000 : code, reason);
+    this.sync.forget(ws);
     await this.load();
-    if (this.core && !this.core.meta.campaignCode && (ws.deserializeAttachment() as { role: string } | null)?.role === 'player') this.broadcastRoom();
+    const role = (ws.deserializeAttachment() as { role: string } | null)?.role;
+    if (this.core && !this.core.meta.campaignCode && (role === 'player' || (role === 'host' && this.core.meta.competitionFormat))) this.broadcastRoom(ws);
   }
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Campaign } from '../server/campaign';
+import { FINAL_PENDING_ERROR, UNPLAYED_APPROVAL_ERROR } from '../src/shared/protocol';
 
 vi.mock('cloudflare:workers', () => ({
   DurableObject: class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } },
@@ -173,6 +174,82 @@ describe('campaign enrollment and standings', () => {
     expect(await (await c.host('board')).json()).toMatchObject({ room: { status: 'cancelled', cancellationPending: false }, rows: [], final: true });
     expect(stopped.campaignStandings).not.toHaveBeenCalled();
     expect(pending.campaignStandings).not.toHaveBeenCalled();
+  });
+
+  async function endedCampaign(settings, played) {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_000_000);
+    const c = await fixture(2, 26, 52, settings);
+    await c.join('A', 'T1');
+    for (const heat of c.rooms.values()) heat.rows = [{ ...row(1, null, 0), costs: { elapsedTicks: played ? 100 : 0 } }];
+    await c.host('start', {});
+    vi.setSystemTime(1_000_000 + (settings.preparationSec ?? 0) * 1000 + (played ? 10_000 : 0) - (played ? 0 : 1000));
+    expect(await (await c.host('end', {})).json()).toMatchObject({ room: { status: 'ended' } });
+    return c;
+  }
+
+  it.each([true, 'CABCDEF'])('cancels an unplayed ended round with the dashboard confirmation (%s) and ignores retries', async confirmation => {
+    try {
+      const c = await endedCampaign({ preparationSec: 120 }, false);
+      expect((await c.host('cancel', {})).status).toBe(409);
+      expect(await (await c.host('cancel', { confirmation, round: 2 })).json()).toMatchObject({ error: 'Round changed.' });
+      expect((await c.host('cancel', { confirmation, attempt: 1 })).status).toBe(409);
+      c.reload();
+      expect(await (await c.host('cancel', { confirmation, round: 1, attempt: 0 })).json()).toMatchObject({ room: { status: 'cancelled' } });
+      expect((await c.host('cancel', { confirmation: true })).status).toBe(200);
+      for (const heat of c.rooms.values()) expect(heat.campaignCancel).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('never cancels a scored round or released official results', async () => {
+    try {
+      const played = await endedCampaign({}, true);
+      for (const confirmation of [true, 'CABCDEF']) {
+        expect(await (await played.host('cancel', { confirmation })).json()).toMatchObject({ error: 'This competition has ended.' });
+      }
+      const formal = await endedCampaign({ preparationSec: 60, competitionFormat: 'formal' }, true);
+      expect((await formal.call('release?key=' + formal.hostKey + '&round=1&attempt=0', {})).status).toBe(200);
+      expect(await (await formal.host('cancel', { confirmation: true })).json()).toMatchObject({ error: 'Released results cannot be cancelled.' });
+      for (const c of [played, formal]) {
+        expect(await (await c.host('board')).json()).toMatchObject({ room: { status: 'ended' } });
+        for (const heat of c.rooms.values()) expect(heat.campaignCancel).not.toHaveBeenCalled();
+      }
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps a formal result on hold if an active heat archive is missing', async () => {
+    try {
+      const c = await endedCampaign({ competitionFormat: 'formal' }, true);
+      const kv = c.ctx.storage.kv;
+      const saved = kv.get('final:0');
+      kv.delete('final:0');
+      const approve = () => c.host('release', {});
+      expect((await approve()).status).toBe(503);
+      expect(kv.get('meta').resultsReleased).not.toBe(true);
+      kv.put('final:0', saved);
+      expect((await approve()).status).toBe(200);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('refuses approval of an unplayed formal round but keeps void-and-replay and cancellation', async () => {
+    try {
+      const c = await endedCampaign({ preparationSec: 60, competitionFormat: 'formal' }, false);
+      const release = () => c.call('release?key=' + c.hostKey + '&round=1&attempt=0', {});
+      const refused = await release();
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toEqual({ error: UNPLAYED_APPROVAL_ERROR });
+      c.reload();
+      expect((await release()).status).toBe(409);
+      expect(c.ctx.storage.kv.get('meta').resultsReleased).toBeUndefined();
+      const board = await (await c.host('board')).json();
+      expect(board.room).toMatchObject({ status: 'ended', resultsHeld: true });
+      expect(board.rows.every(r => r.unplayed)).toBe(true);
+      for (const heat of c.rooms.values()) expect(heat.campaignStandings).not.toHaveBeenCalledWith(expect.objectContaining({ final: true }));
+      // Void and replay stays available, and the replay can still be cancelled.
+      expect((await c.call('restart?key=' + c.hostKey + '&attempt=0', {})).status).toBe(200);
+      expect(c.ctx.storage.kv.get('meta')).toMatchObject({ attempt: 1, published: false });
+      expect(await (await c.host('cancel', { confirmation: 'CABCDEF', round: 1, attempt: 1 })).json()).toMatchObject({ room: { status: 'cancelled' } });
+    } finally { vi.useRealTimers(); }
   });
 
   it('preserves scenario rules and a shared zero seed across reloads and multiple heats', async () => {
@@ -406,13 +483,19 @@ describe('campaign enrollment and standings', () => {
       };
       first.campaignBoard.mockImplementationOnce(async () => sample(110)).mockImplementation(racing);
       second.campaignBoard.mockImplementation(racing);
-      expect((await c.host('board')).status).toBe(503);
+      // The racing sample is declined. The host keeps the last complete, uncertified sample.
+      const racingBoard = await c.host('board');
+      expect(racingBoard.status).toBe(200);
+      expect(await racingBoard.json()).toMatchObject({ stale: true, final: false, asOf: start + 9000 });
       expect(first.campaignBoard).toHaveBeenCalledTimes(4);
       expect(second.campaignBoard).toHaveBeenCalledTimes(3);
       expect(first.campaignStandings).not.toHaveBeenCalled();
       first.campaignBoard.mockResolvedValue(sample(113));
       second.campaignBoard.mockResolvedValue(sample(113));
-      expect((await c.host('board')).status).toBe(200);
+      vi.setSystemTime(Date.now() + 2_000);
+      const recovered = await c.host('board');
+      expect(recovered.status).toBe(200);
+      expect(await recovered.json()).not.toHaveProperty('stale');
     } finally { vi.useRealTimers(); }
   });
 
@@ -474,6 +557,111 @@ describe('campaign enrollment and standings', () => {
     await c.alarm();
     expect(second.campaignStandings).toHaveBeenCalledTimes(2);
     expect(second.campaignBoard).toHaveBeenCalledTimes(1);
+  });
+
+  async function seriesWithMissedFinal() {
+    const c = await fixture(2, 26, 52, { rounds: 3 });
+    const a = await (await c.join('A', 'T1')).json();
+    const b = await (await c.join('B', 'T26')).json();
+    const first = c.rooms.get(a.roomCode);
+    const second = c.rooms.get(b.roomCode);
+    first.rows = [row(1, 20)];
+    second.rows = [row(1, 30)];
+    const events = [];
+    const clock = second.campaignClock;
+    second.campaignClock = async function (...args) { events.push('clock:' + (args[5]?.round ?? 1)); return clock.apply(this, args); };
+    const command = (path, attempt = 0) => c.call(path + '?key=' + c.hostKey + '&round=1&attempt=' + attempt, {});
+    expect((await c.host('start', {})).status).toBe(200);
+    second.campaignStandings.mockRejectedValue(new Error('Room unavailable'));
+    expect((await command('end')).status).toBe(200);
+    expect(c.ctx.storage.kv.get('meta').pendingFinal).toEqual([1]);
+    return { c, first, second, events, command };
+  }
+  const finals = heat => heat.campaignStandings.mock.calls.filter(([u]) => u.final);
+
+  it('redelivers a missed final before the next round and refuses until every heat acknowledges, across reloads', async () => {
+    const { c, first, second, events, command } = await seriesWithMissedFinal();
+    expect(finals(second)).toHaveLength(1);
+    const alarms = c.ctx.storage.setAlarm.mock.calls.length;
+    const refused = await command('next');
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({ error: FINAL_PENDING_ERROR });
+    // The request retried the unconfirmed heat only, and left the alarm to keep retrying.
+    expect(finals(second)).toHaveLength(2);
+    expect(finals(first)).toHaveLength(1);
+    expect(c.ctx.storage.setAlarm.mock.calls.length).toBeGreaterThan(alarms);
+    expect(c.ctx.storage.kv.get('meta')).toMatchObject({ round: 1, published: true, pendingFinal: [1] });
+    expect(c.ctx.storage.kv.get('series')).toBeUndefined();
+    expect(events).not.toContain('clock:2');
+    const host = await (await c.host('board')).json();
+    expect(host).toMatchObject({ final: true, room: { round: 1, status: 'ended' }, health: { pendingFinal: 1 } });
+    // After a coordinator reload the heat recovers. Next delivers the final first, then starts round 2.
+    c.reload();
+    second.campaignStandings.mockImplementation(async update => { events.push('final:' + update.round + ':' + update.final); });
+    expect((await command('next')).status).toBe(200);
+    expect(events.indexOf('final:1:true')).toBeGreaterThan(-1);
+    expect(events.indexOf('final:1:true')).toBeLessThan(events.indexOf('clock:2'));
+    expect(finals(second).at(-1)[0]).toMatchObject({ round: 1, final: true, own: [expect.objectContaining({ id: 'T26' })] });
+    expect(finals(first)).toHaveLength(1);
+    expect(c.ctx.storage.kv.get('meta')).toMatchObject({ round: 2, published: false });
+    expect(c.ctx.storage.kv.get('series')).toHaveLength(1);
+    expect((await command('next')).status).toBe(409);
+  });
+
+  it('lets the alarm finish a pending final delivery so the next round can start', async () => {
+    const { c, second, command } = await seriesWithMissedFinal();
+    second.campaignStandings.mockResolvedValue(undefined);
+    await c.alarm();
+    expect(c.ctx.storage.kv.get('meta').pendingFinal).toEqual([]);
+    const delivered = finals(second).length;
+    expect((await command('next')).status).toBe(200);
+    // Nothing was pending, so next did not deliver the final again.
+    expect(finals(second)).toHaveLength(delivered);
+  });
+
+  it('rechecks the round after redelivery so a concurrent void and replay is never advanced', async () => {
+    const { c, second, command } = await seriesWithMissedFinal();
+    second.campaignStandings.mockImplementationOnce(async () => {
+      expect((await command('restart')).status).toBe(200);
+      throw new Error('Room unavailable');
+    });
+    expect(await (await command('next')).json()).toEqual({ error: 'Round changed.' });
+    expect(c.ctx.storage.kv.get('meta')).toMatchObject({ round: 1, attempt: 1, published: false });
+    expect(c.ctx.storage.kv.get('series')).toBeUndefined();
+  });
+
+  it('numbers attempts per round for people while the replay token keeps fencing stale commands', async () => {
+    const c = await fixture(2, 26, 52, { rounds: 3 });
+    const a = await (await c.join('A', 'T1')).json();
+    const heat = c.rooms.get(a.roomCode);
+    heat.rows = [row(1, 20)];
+    const series = [];
+    const clock = heat.campaignClock;
+    heat.campaignClock = async function (...args) { series.push(args[5]); return clock.apply(this, args); };
+    const command = (path, round, attempt) => c.call(`${path}?key=${c.hostKey}&round=${round}&attempt=${attempt}`, {});
+    expect((await c.host('start', {})).status).toBe(200);
+    expect((await command('restart', 1, 0)).status).toBe(200);
+    expect(await (await c.call('info')).json()).toMatchObject({ round: 1, attempt: 1, roundAttempt: 1 });
+    expect((await command('end', 1, 1)).status).toBe(200);
+    expect((await command('next', 1, 0)).status).toBe(409);
+    expect((await command('next', 1, 1)).status).toBe(200);
+    c.reload();
+    const info = await (await c.call('info')).json();
+    expect(info).toMatchObject({ round: 2, attempt: 1, roundAttempt: 0, status: 'running' });
+    expect(series.at(-1)).toMatchObject({ round: 2, attempt: 1, attemptBase: 1 });
+    // A tab from before the next round still carries the old token and is refused.
+    expect((await command('pause', 2, 0)).status).toBe(409);
+    expect((await command('restart', 2, 1)).status).toBe(200);
+    expect(await (await c.call('info')).json()).toMatchObject({ round: 2, attempt: 2, roundAttempt: 1 });
+    const { history, audit } = await (await c.host('history')).json();
+    expect(history.map(r => [r.round, r.attempt, r.roundAttempt, r.outcome])).toEqual([
+      [1, 0, 0, 'voided'], [1, 1, 1, 'completed'], [2, 1, 0, 'voided'],
+    ]);
+    expect(audit.filter(e => e.action === 'next')).toEqual([expect.objectContaining({ round: 2, attempt: 1, roundAttempt: 0 })]);
+    const log = await (await c.call('history.csv?key=' + c.hostKey + '&n=audit')).text();
+    expect(log).toMatch(/,next,2,1,/);
+    expect(log).toMatch(/,void,2,1,/);
+    expect(log).toMatch(/,end,1,2,/);
   });
 
   it('discards a delayed running sample when the host ends the race during score collection', async () => {
@@ -595,4 +783,55 @@ describe('campaign enrollment and standings', () => {
       expect(heat.campaignBoard).toHaveBeenCalledTimes(1);
     } finally { vi.useRealTimers(); }
   });
+});
+
+it('closes new campaign seats at production but honors preexisting receipts after reload', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(1_000_000);
+    const c = await fixture(2, 26, 52, { preparationSec: 120, lockEnrollment: true });
+    const id = crypto.randomUUID();
+    const first = await (await c.join('Amy', 'T1', id)).json();
+    expect(await (await c.host('start', {})).json()).toMatchObject({ room: { lockEnrollment: true } });
+    vi.setSystemTime(1_060_000);
+    await c.host('pause', {});
+    vi.setSystemTime(1_240_000);
+    expect((await c.join('Ben', 'T26')).ok).toBe(true);
+    await c.host('resume', {});
+    vi.setSystemTime(1_300_000);
+    c.reload();
+    expect((await c.join('Amy', 'T1')).status).toBe(409);
+    expect(await (await c.join('Amy', 'T1', id)).json()).toEqual(first);
+  } finally { vi.useRealTimers(); }
+});
+
+it('scores three rounds across heats with one shared seed each, surviving coordinator reloads', async () => {
+  const c = await fixture(2, 26, 52, { rounds: 3, scenario: { seed: 7 } });
+  await c.join('A', 'T1');
+  await c.join('B', 'T26');
+  const [left, right] = c.rooms.values();
+  const command = (path, round) => c.call(path + '?key=' + c.hostKey + '&round=' + round, {});
+  expect((await c.host('start', {})).status).toBe(200);
+  for (let n = 1; n <= 3; n++) {
+    left.rows = [row(1, n === 1 ? null : 20)];
+    right.rows = [row(1, n === 3 ? 20 : 30)];
+    expect((await command('end', n - 1)).status).toBe(409);
+    expect((await command('end', n)).status).toBe(200);
+    c.reload();
+    const { room, rows } = await (await c.host('board')).json();
+    expect(room).toMatchObject({ round: n, rounds: 3, status: 'ended' });
+    expect(rows[0].series.rounds.map(r => r.seed)).toEqual([7,8,9].slice(0,n));
+    if (n === 3) {
+      expect(rows.find(r => r.id === 'T26').series).toMatchObject({ points: 250, rank: 1 });
+      expect(rows.find(r => r.id === 'T1').series).toMatchObject({ points: 200, rank: 2 });
+      expect(await (await c.host('results.csv')).text()).toContain('series_rank,series_points,round_1_seed');
+    } else {
+      expect((await command('next', n)).status).toBe(200);
+      c.reload();
+      const live = await (await c.host('board')).json();
+      expect(live.room.status).toBe('running');
+      expect(live.rows[0].series).toBeUndefined();
+    }
+    expect((await command('next', n)).status).toBe(409);
+  }
 });

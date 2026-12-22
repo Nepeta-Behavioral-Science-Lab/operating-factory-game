@@ -38,7 +38,7 @@ function chart(samples: FlowSample[], key: 'rate'|'wip'|'lead'|'profit', label: 
     <footer><span>${time(samples[0].tick)}</span>${series.length ? fmt(min)+' – '+fmt(max) : '—'}<span>${time(samples.at(-1)!.tick)}</span></footer></article>`;
 }
 
-const meanInventory = (s: GameState) => s.rules.advanced ? tr('Mean on-site inventory','平均廠內存貨') : tr('Mean WIP','平均在製品');
+const meanInventory = (s: GameState) => s.rules.advanced ? tr('Mean on-site inventory · last 60 s','平均廠內存貨 · 近 60 秒') : tr('Mean WIP · last 60 s','平均在製品 · 近 60 秒');
 export function historyCsv(s: GameState) {
   const h = [...(s.stats.history ?? [])];
   if (h.at(-1)?.tick !== s.tick) h.push(sampleFlow(s,data));

@@ -123,3 +123,20 @@ it('rejects incomplete or unsupported actions without interrupting a team before
   expect(state().stats.capitalSpent).toBe(0);
   expect(room.act(id, { type:'place', machine:'melter', x:3, y:2, dir:0 }, 0, start+120_000).ok).toBe(true);
 });
+
+it('tracks actual investment changes without charging preparation refunds, cancelled actions or sales twice', () => {
+  const { room, line, act, state, id } = factory({preparationSec: 120, scenario: {capitalBudget: 500}});
+  line();
+  act({ type:'remove', x: 3, y: 2 });
+  act({ type:'place', machine: 'melter', x: 3, y: 2, dir: 0 });
+  act({ type:'upgrade', x: 3, y: 2 }, 240_000);
+  const spent = state().stats.capitalSpent!;
+  expect(spent).toBeGreaterThan(400);
+  expect(room.act(id, {type:'upgrade', x:3,y:2}, 0, start + 240_001).ok).toBe(false);
+  room.states.set(id, deserialize(serialize(state())));
+  act({ type:'remove', x: 3, y: 2 }, 300_000);
+  room.end(start + 480_000);
+  const row = room.leaderboard()[0];
+  expect(row.debrief?.investments).toEqual({opening:400, changes:[[1200,spent - 400]]});
+  expect(row.costs?.capitalSpent).toBe(spent);
+});

@@ -10,13 +10,23 @@ Factory Ops is a browser game for teaching operations management. Students lay o
 | Free play | Build a factory at your own pace. Progress is saved in the browser. Use **Export save** to move a factory to another device. | Browser |
 | Competition | Host a timed room for individuals or teams. Choose a financial, delivery, inventory, quality or efficiency goal and optionally set a shared capital limit. Share a join code or QR code and export the results as CSV. Large-event campaigns combine standings across rooms. | Cloudflare Worker and Durable Objects |
 
+## Open issue for instructors hosting up to 500 players
+
+On unstable connections, students may see a change before the server confirms it. An edit sent near a deadline can arrive too late. If a connection drops during a purchase, the student may be unsure whether it went through.
+
+In one 500-player simulation, all 250 planned reconnections restored the correct seat and layout. In the group with highly variable delays, 5% of edits during simultaneous activity took about a second or longer to confirm. The test used simulated connections from one location. Performance on a school network may differ.
+
+**Before a graded event**, run a short practice round on the classroom network. Ask students to finish edits a few seconds early. After reconnecting, check the factory and remaining budget before repeating a purchase. If many students lose connection, pause the competition and check the host dashboard before resuming.
+
+## Hosting a competition
+
 The main menu opens separate screens for joining, hosting, and practice. On the host dashboard, **Cancel competition** closes the old join code and discards the standings. Cancelling removes the QR code and room number from the dashboard. The menu enables **Open dashboard** only for a saved competition that still exists and has not been cancelled. After Start, the host must type the full competition code. **Edit settings and create replacement** copies the settings into a new setup with a new join code.
 
 In Free Play and Competition, **Start tier** sets the starting cash and research. **Max tier** sets the highest tier players can unlock. Set both to Tier 2 for an electronics run where Floor 3 stays closed. Floor 1 remains available to supply parts.
 
 For lesson planning, the [production capacity table](docs/120226-v03-production-capacity.md) gives gross output and expected good units per minute for each machine and upgrade level.
 
-## Classroom tools in this checkout
+## Classroom tools
 
 New rooms and campaigns start with a **10-minute inventory efficiency challenge**. Teams must sell at least 160 good steel sheets made on site with 100% acceptance. By default, teams have two additional minutes to build, reposition by removing and rebuilding at full refund, and configure equipment. Production starts automatically. Set preparation to zero to include setup in the production clock. The exercise uses Standard assistance, Tier 1, a $500 capital limit and seed 7. Expansion, defects, credit and advanced operations start off.
 
@@ -37,7 +47,27 @@ For a fair layout comparison, give everyone the same product, tiers and prices. 
 | Output-weighted efficiency | Multiply inventory efficiency by qualifying deliveries divided by the target. Requires a product target. |
 | Inventory efficiency per $100 | Maximize eligible good sales per minute divided by round mean inventory, multiplied by 100 divided by gross capital spent. Requires a product target and positive spending. |
 
+Choose a preset for inventory efficiency, quality control, bottlenecks, lean production, supply chains, maintenance or profit. The host can edit the settings. The setup estimate uses one reference line. Check starting cash, raw materials and the capital limit separately. If a target requires 100% acceptance, a single eligible return rules it out. The progress display assumes no further returns when counting the additional good deliveries needed.
+
+A competition lasts one round by default. For three or five rounds, the instructor starts each next round in the same room. Teams and seats remain, factories start fresh, and the shared 32-bit seed advances by one. Download the detailed CSV for each graded round before the competition expires. Later exports retain earlier round ranks, seeds and points. For N factories, rank R earns 100 × (N + 1 − R) / N points rounded to two decimal places. Ties share points. Unfinished missions, missed rounds and unqualified entries earn zero. The highest total wins. Zero totals stay unranked.
+
+**Classroom** remains the default. In **Formal competition** and **Tournament**, new enrollment closes at production. Existing participants can reconnect. Students wait for instructor approval before they see official results. Tournaments require three or five rounds. The instructor can void a disputed attempt and replay with the same roster and seed before releasing results. A replay replaces the previous attempt for scoring. A round ended before the first production tick earns no points. An unfinished delivery race shows progress without naming a winner.
+
+Select **Automatic production** to make production observation-only. Teams can build and adjust controls during preparation, which must last at least one minute. Once production begins, the server locks editing and new enrollment. Leave this option unchecked for competitions that require students to respond to changing conditions.
+
+**History and audit log** gives the instructor the most recent 20 round records with CSV downloads and up to 200 logged actions within the competition's retention period. Keep independent copies of graded results. For large events the host dashboard shows room health. A delayed sample is marked as stale and cannot certify final results.
+
+Teammates share control. Changes are sent promptly to connected teammates. If a machine was replaced before an edit arrived, the game refreshes the board and asks the player to select again. Hosts can close new admissions when production starts. Saved seats can still reconnect.
+
+Final reports distinguish the last 60 seconds, the time since a factory joined, and the common round clock used for grading. The unit balance includes parts in transit and conversions. Missing counts in older saves stay unavailable. Station times cover the supply and processing stations still installed at the end. Waiting and downtime are measured in station-seconds. The final Little’s Law check explains when the recent flow does not support a comparison.
+
+Final reports separate eligible deliveries over the competition clock from recent sales across all products. A late factory has less production time, reported separately with its settled orders. Comparison charts use only intervals with matching start and end times.
+
 Once results are final, **Round review** compares two factories. Move the time slider to inspect each interval’s mean on-site inventory and good deliveries per minute. In a product challenge only the chosen on-site product contributes deliveries, while inventory covers the whole factory. Closing controls and a decision timeline explain rate, buffer, batch and power changes. Decisions made before production appear at 0:00. Long histories keep up to 60 scheduled intervals plus the final reading, 24 station settings and 24 selected decisions. A notice identifies partial histories. Instructors can use the discussion prompts after the charts.
+
+After scoring, expand the review to investigate a possible constraint, inventory and investment, or quality costs. Busy time with a blocked supplier or a starved customer suggests a constraint. Other product lines and edits can also explain the pattern. Actual station output includes defective units. The continuous rate assumes the closing setup. Sold equipment is absent from the closing station list.
+
+The latest 12 investment times are retained. The review shows selected decisions with equal observation periods on either side, leaving out intervals that span the decision. An association alone cannot establish a cause. Direct inspection charges exclude wages and electricity. Prevention and inspection spending is already included in the accounts. Rejected pieces are counted without assigning an extra cost to parts already paid for.
 
 Select an extractor or purchasing dock and open **Settings** to schedule batches. Enter units and seconds between batch starts. The source runs at full speed until the batch is released or the interval ends. Unused capacity expires. Return to full speed to restore the steady-rate control.
 
@@ -49,10 +79,10 @@ Free play offers three local save slots. Existing saves open in slot 1. To reuse
 
 ## Run a release locally
 
-Install Git and Node.js 22.12 or later with npm. From a terminal, download the v0.1.8 preview and install its pinned dependencies.
+Install Git and Node.js 22.12 or later with npm. From a terminal, download the v0.1.10 preview and install its pinned dependencies.
 
 ```sh
-git clone --branch v0.1.8 https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game.git
+git clone --branch v0.1.10 https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game.git
 cd operating-factory-game
 npm ci
 ```
@@ -64,6 +94,18 @@ npm run dev:server
 ```
 
 Open `http://127.0.0.1:8787`. In **Competition**, create a room. Open the same address in a private browser window, join with the room code and a player name, and confirm the player appears in the host lobby. This checks the API and the live connection before class.
+
+### Private competition checks
+
+Use disposable local data and loopback only. With dependencies installed, run `npm run build`, `npm test` and `npm run e2e`. For the live tests start `npx wrangler dev --local --ip 127.0.0.1 --port 8794 --persist-to /tmp/factory-ops-check` with a fresh temporary storage directory. In a second terminal run
+
+```sh
+node tests/series-live.mjs 8794
+node tests/formal-live.mjs 8794
+node tests/worker-scale.mjs port=8794 players=500 mode=soak
+```
+
+The soak uses two minutes of preparation and ten minutes of production. `mode=quick` ends early. Runs above 500 students use multiple independent campaigns and separate leaderboards. The single-campaign limit remains 500. Local WebSocket timings do not predict latency on a school network.
 
 ## Host single-player on your own web server
 

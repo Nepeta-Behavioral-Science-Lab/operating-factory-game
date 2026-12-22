@@ -146,3 +146,32 @@ it('requires a measured inventory integral and product-specific lead times', () 
   room.meta.scoring = 'lead';
   expect(room.leaderboard()[1]).toMatchObject({ name: 'Beta', score: null, rank: 0 });
 });
+
+it.each([
+  // [percentage, delivered, returned, minimum further good deliveries]
+  [100, 0, 1, null],
+  [100, 159, 0, 1],
+  [100, 100_000, 1, null], // displays as 100.00% without threshold-aware formatting
+  [98, 160, 4, 36],
+  [98, 0, 4, 196],
+  [98, 195, 4, 1],
+  [98, 196, 4, 0],
+  [97, 160, 5, 2],
+  [95, 159, 1, 1],
+  [0, 0, 100, 160],
+] as const)('counts only eligible units at %i%% with %i good and %i returned', (minQuality, good, returned, needed) => {
+  const { room, a } = setup('throughput', { ...target, quantity: 160, minQuality });
+  a.manufacturedSold!.steel_sheet = good;
+  a.manufacturedReturnsByItem!.steel_sheet = returned;
+  const read = () => studentRows(room.leaderboard(), false).find(row => row.name === 'Alpha')!;
+  const row = read();
+  expect(row.additionalGoodRequired).toBe(needed);
+  expect(row.score != null).toBe(needed === 0);
+  expect(row.costs).toBeUndefined();
+  if (needed) {
+    a.manufacturedSold!.steel_sheet += needed - 1;
+    expect(read().score).toBeNull();
+    a.manufacturedSold!.steel_sheet++;
+    expect(read().score).not.toBeNull();
+  }
+});

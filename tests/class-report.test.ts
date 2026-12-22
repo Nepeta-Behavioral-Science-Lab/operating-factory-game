@@ -41,6 +41,17 @@ it('counts distinct factories for the instructor and actual machines for each ro
   expect(hostSummary([{ ...row(1), condition: undefined }])).toBe('');
 });
 
+it('passes cent-precision profit and net worth to the formatter instead of rounding to whole dollars', () => {
+  lang.code = 'en';
+  const cents = (n: number) => '$' + n.toFixed(2);
+  const first = { ...row(1), netWorth: 512.75, profit: 12.34 };
+  const own = { ...row(2), netWorth: 512.25, profit: 12.31 };
+  expect(factorySnapshot(first, false, cents)).toContain('profit $12.34');
+  const html = finalComparison([first, own], own, cents);
+  expect(html).toContain('<td>$512.25</td><td>$512.75</td><td>$-0.50</td>');
+  expect(html).toContain('<td>$12.31</td><td>$12.34</td><td>$-0.03</td>');
+});
+
 it('compares the student with the leader, handles ties and suppresses missing lead times and unsafe names', () => {
   const first = { ...row(1), mission: { delivered: 15, finishTick: 104 } };
   const own = { ...row(2), mission: { delivered: 3, finishTick: null } };
@@ -48,7 +59,8 @@ it('compares the student with the leader, handles ties and suppresses missing le
     const html = finalComparison([first, own], own, String);
     expect(html).toContain(lang.code === 'en' ? 'First place' : '第一名');
     expect(html).toContain('<td>-12</td>');
-    expect(html).toContain('<th scope="row">lead</th><td>—</td><td>—</td><td>—</td>');
+    const recentLead = lang.code === 'en' ? 'All sales lead time · 60 s' : '全部良品前置時間 · 近 60 秒';
+    expect(html).toContain(`<th scope="row">${recentLead}</th><td>—</td><td>—</td><td>—</td>`);
     expect(html).not.toMatch(/<img|NaN|Infinity|undefined/);
     expect(finalComparison([first, own], first, String)).toContain(lang.code === 'en' ? 'Next place' : '下一名');
     expect(finalComparison([first, { ...own, rank: 1 }], first, String)).toContain(lang.code === 'en' ? 'First place' : '第一名');

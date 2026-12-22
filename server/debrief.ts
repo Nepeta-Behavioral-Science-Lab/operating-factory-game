@@ -1,11 +1,15 @@
+import { capacitySummary } from './capacity';
 import { DEFAULT_DATA as data, inputCap, type Action, type Entity, type GameState } from '../src/engine';
 import type { Decision } from '../src/engine/replay';
-import { missionDelivered, type BoardRow } from '../src/shared/protocol';
+import { littleCheck } from '../src/engine/analysis';
+import { holdingByStage, inventoryMeans, lifetimeStationTime, materialBalance, salesMix, stationTime } from '../src/engine/round-measures';
+import { roundFlow } from '../src/shared/round-flow';
+import type { BoardRow } from '../src/shared/protocol';
 import type { RoomMeta } from './room-core';
 
 type Debrief = NonNullable<BoardRow['debrief']>;
 type Sample = Debrief['samples'][number];
-export type RoundTrace = Pick<Debrief, 'samples' | 'partial'>;
+export type RoundTrace = Pick<Debrief, 'samples' | 'partial' | 'investments'>;
 
 // Fixed-size per factory so even the longest campaigns can archive each heat.
 export const ROUND_INTERVALS = 60;
@@ -13,15 +17,26 @@ const MAX_SETTINGS = 24;
 const MAX_EVENTS = 24;
 const MAX_PIECES = 36;
 
+/** Measured final values only. A missing counter stays absent. */
+export function finalMeasures(s: GameState, entryTick?: number): NonNullable<Debrief['measures']> {
+  const materials = materialBalance(s);
+  const lifetime = lifetimeStationTime(s, data);
+  const sales = salesMix(s);
+  const holding = holdingByStage(s, data);
+  const { p, predicted, error, reason } = littleCheck(s, data);
+  return {
+    inventory: inventoryMeans(s, entryTick),
+    stationTime: stationTime(s, data),
+    ...(lifetime && { lifetime }),
+    ...(sales && { sales }),
+    ...(holding && { holding }),
+    ...(materials && { materials }),
+    little: { reason, predicted, error, wip: p.wip, rate: p.rate, lead: p.lead },
+  };
+}
+
 export function sampleRound(s: GameState, meta: RoomMeta): Sample {
-  const stats = s.stats;
-  // Open manufacturing contests exclude resale from the leaderboard numerator.
-  const madeOnly = ['efficiency','quality','throughput','roi'].includes(meta.scoring ?? '');
-  const totals = madeOnly ? stats.manufacturedSold ?? {} : stats.sold;
-  const delivered = meta.mission ? missionDelivered(stats, meta.mission)
-    : meta.challenge ? stats.manufacturedSold?.[meta.challenge.item] ?? 0
-    : Object.values(totals).reduce((total, n) => total + n, 0);
-  return [s.tick, stats.wipIntegral, delivered];
+  return [s.tick, s.stats.wipIntegral, roundFlow(s, meta).deliveries];
 }
 
 /** Late joiners begin with a known zero-output interval. For an older checkpoint
@@ -29,7 +44,26 @@ export function sampleRound(s: GameState, meta: RoomMeta): Sample {
 export function beginTrace(s: GameState, meta: RoomMeta, fresh = false): RoundTrace {
   const samples: Sample[] = [[0, 0, 0]];
   if (s.tick) samples.push(sampleRound(s, meta));
-  return { samples, ...(!fresh && s.tick > 0 && { partial: true }) };
+  return { samples, ...(fresh && { investments: { opening: 0, changes: [] } }), ...(!fresh && s.tick > 0 && { partial: true }) };
+}
+
+// Track gross outlays only after a successful action. Preparation sales refund
+// the capital limit. Production resale proceeds do not replenish it.
+export function recordInvestment(trace: RoundTrace | undefined, tick: number, before: number, after: number) {
+  if (!trace?.investments) return;
+  if (!tick) {
+    trace.investments.opening = after;
+    return;
+  }
+  if (after <= before) return;
+  const changes = trace.investments.changes;
+  const last = changes.at(-1);
+  if (last?.[0] === tick) last[1] += after - before;
+  else changes.push([tick, after - before]);
+  if (changes.length > 12) {
+    changes.shift();
+    trace.partial = true;
+  }
 }
 
 function bufferSize(e: Entity): number | null {
@@ -60,7 +94,7 @@ function controls(s: GameState): Decision[] {
   return log.filter(event => chosen.has(event));
 }
 
-export function finalDebrief(s: GameState, meta: RoomMeta, trace = beginTrace(s, meta)): Debrief {
+export function finalDebrief(s: GameState, meta: RoomMeta, trace: RoundTrace & { entryTick?: number } = beginTrace(s, meta)): Debrief {
   // An early finish may split an interval. Do not mutate an archived factory
   // when a host refreshes the final board.
   const samples = trace.samples.filter(([tick]) => tick < s.tick);
@@ -75,5 +109,10 @@ export function finalDebrief(s: GameState, meta: RoomMeta, trace = beginTrace(s,
   }
   const events = controls(s);
   if (events.length !== s.replay?.events.length) partial = true;
-  return { samples, settings, events, ...(partial && { partial: true }) };
+  const quality = {
+    defectsScrapped: s.stats.defectsScrapped,
+    ...(s.stats.qualityCosts && { spending: { ...s.stats.qualityCosts } }),
+  };
+  return { samples, settings, events, investments: trace.investments, quality, capacity: capacitySummary(s),
+    measures: finalMeasures(s, trace.entryTick), ...(partial && { partial: true }) };
 }

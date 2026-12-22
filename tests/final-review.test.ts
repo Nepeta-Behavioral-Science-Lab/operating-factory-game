@@ -15,6 +15,10 @@ it('shares a read-only plan after finalisation, with escaped names and exact cos
   const plan=winningPlan(board);
   expect(plan).toContain('<rect');
   expect(plan).not.toContain('<b>');
+  // A co-winner from another heat can appear first without the heat's winning layout.
+  const tied = { ...board[0], name: 'Team 100', id: 'T100', winnerLayout: undefined };
+  expect(winningPlan([tied, ...board])).toBe(plan);
+  expect(winningPlan([tied, { ...board[0], rank: 2 }])).toBe('');
   const [,head,line]=resultsCsv(room,board).trimEnd().split('\n');
   expect(line.split(',')).toHaveLength(head.split(',').length);
   expect(Number(line.split(',')[head.split(',').indexOf('net_construction')])).toBeGreaterThan(0);

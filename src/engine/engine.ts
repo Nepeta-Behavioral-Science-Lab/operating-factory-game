@@ -40,6 +40,11 @@ export interface BeltSlot extends Unit {
 
 export type MachineStatus = 'working' | 'starved' | 'blocked' | 'idle' | 'broken' | 'noCash' | 'off';
 
+/** Where held inventory sits: station input queues, running work, station output
+ * queues, belts, elevators and routers, and finished stock (advanced rooms). */
+export const WIP_STAGES = ['inputs', 'active', 'outputs', 'transport', 'stock'] as const;
+export type WipStage = typeof WIP_STAGES[number];
+
 export interface Entity {
   id: number;
   type: string;
@@ -48,6 +53,9 @@ export interface Entity {
   dir: Dir;
   level: number;
   sixSigma?: true;
+  /** Competition only: the placing client's nonce, verified unique by the server. It tells
+   * a predicted placement apart from another client's station with the same ID and cell. */
+  nonce?: string;
   /** Total money spent on this entity (purchase and upgrades), used for refunds. */
   spent: number;
   recipe: string | null;
@@ -69,6 +77,9 @@ export interface Entity {
   utilWeight?: number;
   /** Observed ticks by state since installation or the first supported save. */
   times?: Partial<Record<MachineStatus, number>>;
+  /** Physical releases, gross output units, or inspections since installation.
+   * Absent on legacy stations without a complete count for the observed ticks. */
+  completedUnits?: number;
   status: MachineStatus;
   /** Player-set input buffer size per item; null uses the default. */
   bufferCap: number | null;
@@ -185,6 +196,8 @@ export interface Stats {
   buildCost: number;
   /** Gross investment. Reselling equipment or undoing a sale only affects net buildCost. */
   capitalSpent?: number;
+  /** Subsets of gross investment and running costs. Old saves have no full history. */
+  qualityCosts?: { sixSigma: number; researchPoints: number; inspectorCapital: number; inspectorRunning: number };
   runningCost: number;
   /** Advanced mode. Wages and electricity are included in runningCost. */
   wageCost?: number;
@@ -213,6 +226,8 @@ export interface Stats {
   made: number;
   defectsMade: number;
   sold: Record<string, number>;
+  /** All good sales by product, including resale in unrestricted races. */
+  soldLeadTicks?: Record<string, number>;
   manufacturedSold?: Record<string, number>;
   manufacturedReturns?: number;
   manufacturedReturnsByItem?: Record<string, number>;
@@ -229,6 +244,21 @@ export interface Stats {
   /** Latest loss or unit-changing transformation per source. Key 0 is untraced inventory. */
   flowBreaks?: Record<number, number>;
   history?: FlowSample[];
+  /** Unit counts for material reconciliation, kept since the factory was created.
+   * Absent in older saves: their reconciliation is unavailable rather than estimated.
+   * released: raw units from extractors; bought: parts ordered at purchasing docks;
+   * joined: inputs absorbed when a batch starts (inputs − 1);
+   * split: extra outputs when a batch ends (outputs − 1). */
+  ledger?: { released: number; bought: number; joined: number; split: number };
+  /** Good sales since the factory was created: spot sales at the full or the reduced
+   * oversupply price, and contract orders. Absent in older saves (unavailable, not estimated). */
+  salesMix?: { full: number; discounted: number; contract: number };
+  /** End-of-tick unit-ticks by stage since the factory was created. Their sum equals
+   * wipIntegral, so holding cost splits exactly by stage. Absent in older saves. */
+  wipStages?: Record<WipStage, number>;
+  /** State ticks of processing and supply stations removed or sold since the factory
+   * was created. Undo restores them to the station. Absent in older saves. */
+  retired?: { stations: number; times: Partial<Record<MachineStatus, number>> };
   wipIntegral: number;
   exits: number;
   leadSum: number;
@@ -294,7 +324,7 @@ export const UNDO_SELL_TICKS = 150;
 /** Largest area the sell tool can clear in one action. */
 export const MAX_SELL_AREA = 400;
 
-export type Action =
+export type Action = (
   | { type: 'setFulfillment'; policy: Fulfillment }
   | { type: 'place'; machine: string; x: number; y: number; dir: Dir }
   | { type: 'remove'; x: number; y: number }
@@ -317,7 +347,97 @@ export type Action =
   | { type: 'setRoute'; x: number; y: number; mode: RouteMode; filter?: string | null }
   | { type: 'setPurchase'; x: number; y: number; item: string | null }
   | { type: 'research'; node: string }
-  | { type: 'buyZone'; zone: string };
+  | { type: 'buyZone'; zone: string }
+) & {
+  id?: number; ids?: number[];
+  /** Place: the new station's nonce. Other station commands: the target's nonce, or null for a station without one. */
+  nonce?: string | null;
+  /** Sell and undo: one nonce (or null) per id. */
+  nonces?: (string | null)[];
+};
+
+export const STALE_TARGET = 'This station has changed. Refresh the controls.';
+
+const NONCE = /^[A-Za-z0-9_-]{8,64}$/;
+export const validNonce = (n: unknown): n is string => typeof n === 'string' && NONCE.test(n);
+
+/** A placement nonce from a random source. The server still checks it. */
+export function newPlacementNonce(): string {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Server check of a placement nonce: well formed and not already used by a station
+ * that exists or can be restored by undo. Missing nonces keep older clients working. */
+export function placementNonceError(s: GameState, a: Action): string | null {
+  if (!a || a.type !== 'place' || a.nonce === undefined) return null;
+  if (!validNonce(a.nonce)) return 'Invalid action.';
+  const used = (e: Entity) => e.nonce === a.nonce;
+  if (Object.values(s.entities).some(used) || s.lastSold?.entities.some(used)) return 'Invalid action.';
+  return null;
+}
+
+/** Nonces a command depends on, for deferring it until its placement is confirmed. */
+export function targetNonces(a: Action): string[] {
+  const list = a.type === 'sell' || a.type === 'undoSell' ? a.nonces ?? [] : a.type === 'place' ? [] : [a.nonce];
+  return list.filter((n): n is string => typeof n === 'string');
+}
+
+const nonceOf = (e: Entity | undefined) => e?.nonce ?? null;
+
+/** Enumerate each machine once, in cell order, even for a partial footprint. */
+function saleTargets(s: GameState, a: Extract<Action, { type: 'sell' }>): Entity[] {
+  const w = Math.floor(a.w), h = Math.floor(a.h);
+  if (!(w >= 1 && h >= 1) || w * h > MAX_SELL_AREA) return [];
+  const found = new Set<Entity>();
+  for (let dy = 0; dy < h; dy++) {
+    for (let dx = 0; dx < w; dx++) {
+      const e = getEntity(s, a.x + dx, a.y + dy);
+      if (e) found.add(e);
+    }
+  }
+  return [...found];
+}
+
+function saleIds(s: GameState, a: Extract<Action, { type: 'sell' | 'undoSell' }>): number[] {
+  return (a.type === 'sell' ? saleTargets(s, a) : s.lastSold?.entities ?? []).map(e => e.id);
+}
+
+/** Bind before optimistic changes. Preserve any ID captured when the form opened. */
+export function bindActionTargets(s: GameState, a: Action): Action {
+  if (a.type === 'sell' || a.type === 'undoSell') {
+    if (a.ids !== undefined) return a;
+    const found = a.type === 'sell' ? saleTargets(s, a) : s.lastSold?.entities ?? [];
+    return { ...a, ids: found.map(e => e.id), nonces: found.map(nonceOf) };
+  }
+  if ('x' in a && a.type !== 'place') {
+    const e = getEntity(s, a.x, a.y);
+    // The nonce identifies the exact station, even if another client's station has the same ID.
+    if (e && (a.id === undefined || a.id === e.id)) return { ...a, id: e.id, ...(a.nonce === undefined && { nonce: nonceOf(e) }) };
+  }
+  return a;
+}
+
+/** Settings may change freely while a teammate edits the same physical machine. */
+export function sameActionTargets(s: GameState, a: Action, required = false): boolean {
+  if (!a || typeof a !== "object") return false;
+  if (a.type === 'sell' || a.type === 'undoSell') {
+    if (!required && a.ids === undefined) return true;
+    const found = a.type === 'sell' ? saleTargets(s, a) : s.lastSold?.entities ?? [];
+    const ids = found.map(e => e.id);
+    if (a.nonces !== undefined && (!Array.isArray(a.nonces) || a.nonces.length !== found.length ||
+        found.some((e, i) => nonceOf(e) !== a.nonces![i]))) return false;
+    return Array.isArray(a.ids) && ids.length === a.ids.length && ids.every((id, i) => id === a.ids![i]);
+  }
+  if ('x' in a && a.type !== 'place') {
+    const e = getEntity(s, a.x, a.y);
+    if (a.nonce !== undefined && nonceOf(e) !== a.nonce) return false;
+    if (!required && a.id === undefined) return true;
+    return Number.isSafeInteger(a.id) && e?.id === a.id;
+  }
+  return true;
+}
 
 export type ActionResult = { ok: true } | { ok: false; error: string };
 
@@ -425,6 +545,7 @@ export function createGame(map: MapDef, seed = 1, rules: Rules = {}): GameState 
       revenue: 0,
       buildCost: 0,
       capitalSpent: 0,
+      qualityCosts: { sixSigma: 0, researchPoints: 0, inspectorCapital: 0, inspectorRunning: 0 },
       runningCost: 0,
       holdingCost: 0,
       materialCost: 0,
@@ -442,6 +563,10 @@ export function createGame(map: MapDef, seed = 1, rules: Rules = {}): GameState 
       sold: {},
       recentSales: [],
       recentLead: [],
+      ledger: { released: 0, bought: 0, joined: 0, split: 0 },
+      salesMix: { full: 0, discounted: 0, contract: 0 },
+      wipStages: { inputs: 0, active: 0, outputs: 0, transport: 0, stock: 0 },
+      retired: { stations: 0, times: {} },
       wipIntegral: 0,
       exits: 0,
       leadSum: 0,
@@ -715,6 +840,20 @@ function breakFlow(s: GameState, source: number | undefined) {
   (s.stats.flowBreaks ??= {})[source ?? 0] = s.tick;
 }
 
+const TIMED_KINDS = new Set(['converter', 'extractor', 'purchaser', 'inspector']);
+
+/** Keep a removed station's measured state time (sign 1), or take it back when an
+ * undo restores the same station with the same counters (sign -1). */
+function retireTimes(state: GameState, data: GameData, e: Entity, sign: 1 | -1) {
+  const r = state.stats.retired;
+  if (!r || !e.times || !TIMED_KINDS.has(data.machines[e.type].kind) || !measuredTicks(e)) return;
+  r.stations += sign;
+  for (const k in e.times) {
+    const key = k as MachineStatus;
+    r.times[key] = (r.times[key] ?? 0) + sign * (e.times[key] ?? 0);
+  }
+}
+
 /** Sell machines for their refund and remember them (emptied) so the sale can be undone. */
 function sellEntities(state: GameState, data: GameData, list: Entity[], preparing: boolean): ActionResult {
   // A plan can only release the exact investment in unused equipment.
@@ -726,7 +865,11 @@ function sellEntities(state: GameState, data: GameData, list: Entity[], preparin
   const kept: Entity[] = [];
   for (const e of list) {
     refund += preparing ? e.spent : refundOf(data, e);
+    if (preparing && state.stats.qualityCosts && data.machines[e.type].kind === 'inspector') {
+      state.stats.qualityCosts.inspectorCapital -= e.spent;
+    }
     state.stats.scrapped += unitsHeld(e) + (e.inbound?.length ?? 0);
+    retireTimes(state, data, e, 1);
     visitHeld(e, source => breakFlow(state, source));
     delete e.pendingFlow;
     delete e.inbound;
@@ -768,6 +911,31 @@ function totalWip(entities: Entity[]): number {
   let n = 0;
   for (const e of entities) n += unitsHeld(e);
   return n;
+}
+
+/** The same count as countWip in one pass. When stage counters exist, add this
+ * tick's units to them, so their sum always equals the inventory integral. */
+function heldByStage(state: GameState, data: GameData, entities: Entity[], acc?: Record<WipStage, number>): number {
+  if (!acc) return totalWip(entities) + stockCount(state);
+  let total = 0;
+  for (const e of entities) {
+    const n = unitsHeld(e);
+    if (!n) continue;
+    total += n;
+    const kind = data.machines[e.type].kind;
+    if (kind === 'conveyor' || kind === 'elevator' || kind === 'splitter' || kind === 'merger') {
+      acc.transport += n;
+      continue;
+    }
+    const active = e.working ? 1 : 0, outputs = e.outBuf.length, belt = e.belt ? 1 : 0;
+    acc.active += active;
+    acc.outputs += outputs;
+    acc.transport += belt;
+    acc.inputs += n - active - outputs - belt;
+  }
+  const stock = stockCount(state);
+  acc.stock += stock;
+  return total + stock;
 }
 
 export function getEntity(state: GameState, x: number, y: number): Entity | undefined {
@@ -954,7 +1122,10 @@ function performAction(state: GameState, data: GameData, a: Action, preparing: b
       const recipe = def.recipes?.find((r) => isUnlocked(state, data.recipes[r].research) || !!state.rules.allowed) ?? null;
       const error = invest(state, cost);
       if (error) return { ok: false, error };
+      if (def.kind === 'inspector' && state.stats.qualityCosts) state.stats.qualityCosts.inspectorCapital += cost;
       state.entities[i] = newEntity(state, def.id, a.x, a.y, dir, recipe, cost);
+      if (validNonce(a.nonce)) state.entities[i].nonce = a.nonce;
+      if (['extractor', 'purchaser', 'converter', 'inspector'].includes(def.kind)) state.entities[i].completedUnits = 0;
       if (def.kind === 'extractor' || def.kind === 'purchaser') state.entities[i].flowSince = state.tick;
       if (state.rules.advanced === true && def.kind === 'converter') {
         state.entities[i].staffed = operatorCount(state) < OPERATOR_LIMIT;
@@ -971,16 +1142,9 @@ function performAction(state: GameState, data: GameData, a: Action, preparing: b
     case 'sell': {
       const w = Math.floor(a.w), h = Math.floor(a.h);
       if (!(w >= 1 && h >= 1) || w * h > MAX_SELL_AREA) return { ok: false, error: 'Area too large.' };
-      const found = new Map<number, Entity>();
-      for (let y = a.y; y < a.y + h; y++) {
-        for (let x = a.x; x < a.x + w; x++) {
-          if (!inside(state, x, y)) continue;
-          const k = state.occ[idx(state, x, y)];
-          if (k >= 0 && state.entities[k]) found.set(k, state.entities[k]);
-        }
-      }
-      if (!found.size) return { ok: false, error: 'Nothing to remove.' };
-      return sellEntities(state, data, [...found.values()], preparing);
+      const found = saleTargets(state, a);
+      if (!found.length) return { ok: false, error: 'Nothing to remove.' };
+      return sellEntities(state, data, found, preparing);
     }
     case 'undoSell': {
       const b = state.lastSold;
@@ -996,6 +1160,7 @@ function performAction(state: GameState, data: GameData, a: Action, preparing: b
       for (const e of b.entities) {
         if (state.rules.advanced === true && e.staffed) e.staffed = available-- > 0;
         if (e.flowSince !== undefined) e.flowSince = state.tick;
+        retireTimes(state, data, e, -1);
         const key = idx(state, e.x, e.y);
         state.entities[key] = e;
         for (const c of entityCells(data, e)) state.occ[idx(state, c.x, c.y)] = key;
@@ -1030,6 +1195,10 @@ function performAction(state: GameState, data: GameData, a: Action, preparing: b
       if (error) return { ok: false, error };
       e.spent += cost;
       e.sixSigma = true;
+      if (state.stats.qualityCosts) {
+        state.stats.qualityCosts.sixSigma += cost;
+        state.stats.qualityCosts.researchPoints += SIX_SIGMA_RP;
+      }
       return { ok: true };
     }
     case 'upgrade': {
@@ -1041,6 +1210,7 @@ function performAction(state: GameState, data: GameData, a: Action, preparing: b
       const cost = upgradeCost(def, e.level, state);
       const error = invest(state, cost);
       if (error) return { ok: false, error };
+      if (def.kind === 'inspector' && state.stats.qualityCosts) state.stats.qualityCosts.inspectorCapital += cost;
       e.spent += cost;
       e.level += 1;
       return { ok: true };
@@ -1268,7 +1438,13 @@ function sell(state: GameState, data: GameData, u: Unit) {
   state.rp += price * data.researchPerRevenue;
   s.revenue += price;
   s.sold[u.item] = (s.sold[u.item] ?? 0) + 1;
+  // Same classification as recentSales, which sets the next spot price.
+  if (s.salesMix) s.salesMix[order ? 'contract' : price === item.price ? 'full' : 'discounted'] += 1;
   const lead = state.tick - u.birth;
+  // A legacy save may lack the earlier lead times for this product. Keep
+  // that mean unavailable rather than dividing a partial sum by all sales.
+  const byItem = s.soldLeadTicks ??= {};
+  if (s.sold[u.item] === 1 || byItem[u.item] != null) byItem[u.item] = (byItem[u.item] ?? 0) + lead;
   if (u.manufactured) {
     const sales = s.manufacturedSold ??= {};
     sales[u.item] = (sales[u.item] ?? 0) + 1;
@@ -1579,6 +1755,8 @@ function stepConverter(state: GameState, data: GameData, e: Entity, speed: numbe
     }
     e.working = true;
     e.progress = 0;
+    // A running batch counts as one unit of inventory until it completes.
+    if (state.stats.ledger) state.stats.ledger.joined += Object.values(recipe.inputs).reduce((sum, n) => sum + n, 0) - 1;
     if (cards) e.pendingCards = [...cards];
     e.pendingBirth = birth;
     e.pendingDefect = defect;
@@ -1594,6 +1772,8 @@ function stepConverter(state: GameState, data: GameData, e: Entity, speed: numbe
   if (e.progress < recipe.ticks) return true;
   // An older save may already have one unlabelled batch in progress.
   if (state.rules.advanced && !e.pendingCards) e.pendingCards = [newCard(state)];
+  if (e.completedUnits != null) e.completedUnits += outN;
+  if (state.stats.ledger) state.stats.ledger.split += outN - 1;
   const rate = defectRateOf(state, e.type, e.level, e.sixSigma);
   for (const [item, n] of Object.entries(recipe.outputs)) {
     for (let i = 0; i < n; i++) {
@@ -1677,11 +1857,14 @@ function stepRelease(state: GameState, data: GameData, e: Entity, def: MachineDe
   e.status = 'working';
   e.progress += work;
   if (e.progress < need) return true;
+  if (e.completedUnits != null) e.completedUnits++;
   if (e.batch) e.batch.remaining--;
   if (limit !== null) e.releaseCredit = Math.max(0, (e.releaseCredit ?? 0) - minute);
   state.cash -= price;
   if (buying) state.stats.purchaseCost += price;
   else state.stats.materialCost += price;
+  const ledger = state.stats.ledger;
+  if (ledger) ledger[buying ? 'bought' : 'released'] += 1;
   // Count a new order immediately so another source in this tick cannot reuse its place.
   if (load) load.reserved++;
   if (advanced && buying) {
@@ -1785,6 +1968,7 @@ function stepInspector(state: GameState, data: GameData, e: Entity, def: Machine
     e.status = 'blocked';
     return false;
   }
+  if (e.completedUnits != null) e.completedUnits++;
   if (e.pendingDefect) {
     breakFlow(state, e.pendingFlow);
     state.stats.defectsCaught += 1;
@@ -1920,7 +2104,9 @@ export function step(state: GameState, data: GameData): void {
     e.util += ((busy ? 1 : 0) - e.util) / e.utilWeight;
     // A lab pays its own fee. Power-off stops equipment charges, but assigned staff still earn wages.
     const fullPerTick = def.kind === 'lab' || e.off ? 0 : def.runCostPerMin / (60 * data.tickRate);
-    runCostPerTick += fullPerTick * (busy ? 1 : data.idleCostShare);
+    const direct = fullPerTick * (busy ? 1 : data.idleCostShare);
+    runCostPerTick += direct;
+    if (def.kind === 'inspector' && state.stats.qualityCosts) state.stats.qualityCosts.inspectorRunning += direct;
     if (e.outBuf.length) outputs.push(e);
   }
 
@@ -1943,7 +2129,7 @@ export function step(state: GameState, data: GameData): void {
 
   const s = state.stats;
   if (market) closeOrder(market, state.tick, data);
-  const wip = totalWip(entities) + stockCount(state);
+  const wip = heldByStage(state, data, entities, s.wipStages);
   const holding = (wip * data.holdingCostPerItemSec) / data.tickRate;
   state.cash -= runCostPerTick + holding;
   s.runningCost += runCostPerTick;
@@ -2072,7 +2258,11 @@ export function serialize(state: GameState): string {
 }
 
 export function deserialize(json: string): GameState {
-  const s = JSON.parse(json) as GameState;
+  return restoreGame(JSON.parse(json));
+}
+
+/** Restore defaults on a freshly decoded save or factory snapshot. */
+export function restoreGame(s: GameState): GameState {
   if (s.version !== 1) throw new Error('Unsupported save version.');
   s.rules ??= {};
   s.floors ??= [{ id: 1, y0: 0, width: s.width, height: s.height }];
@@ -2082,6 +2272,10 @@ export function deserialize(json: string): GameState {
   s.locked ??= new Array(s.width * s.height).fill(false);
   s.zones ??= [];
   s.terrain ??= s.blocked.map((b) => (b ? 'wall' : null));
+  const quality = s.stats.qualityCosts;
+  // A partial ledger cannot support a whole-round spending comparison.
+  if (quality != null && ![quality.sixSigma, quality.researchPoints, quality.inspectorCapital, quality.inspectorRunning]
+      .every(n => Number.isFinite(n) && n >= 0)) delete s.stats.qualityCosts;
   s.stats.returnsCost ??= 0;
   s.stats.materialCost ??= 0;
   s.stats.purchaseCost ??= 0;

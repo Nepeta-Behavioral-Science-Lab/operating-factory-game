@@ -51,3 +51,17 @@
   .review-select .sample-line { width: 14px; }
   .review-charts svg { font-size: 18px; }
 }
+.review-analysis {
+  margin: 10px 0; font-size: 14px; line-height: 1.45;
+  padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel);
+}
+.review-analysis summary { font-weight: 650; cursor: pointer; }
+.review-analysis[open] > summary, .review-analysis h4 { margin-bottom: 8px; }
+.review-analysis section { overflow-wrap: anywhere; font-size: 13px; }
+.review-analysis section > h4:first-child { border-bottom: 2px solid var(--line); padding: 6px 0; }
+.review-analysis dl { grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); }
+.review-analysis dd { font-size: 16px; }
+.review-analysis table { width: 100%; border-collapse: collapse; text-align: right; }
+.review-analysis caption { font-weight: 650; margin: 8px 0 4px; text-align: left; }
+.review-analysis :is(th,td) { padding: 4px; border-top: 1px solid var(--line); }
+.review-analysis th:first-child { text-align: left; }

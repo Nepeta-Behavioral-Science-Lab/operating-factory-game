@@ -1,5 +1,14 @@
 # Factory Ops changelog
 
+## v0.1.10
+
+- Choose a classroom exercise from seven presets or set up a formal competition or tournament. Keep the same roster across three or five rounds, review results before release and replay a disputed round.
+- Monitor attendance across rooms, close enrollment when production starts and optionally lock edits during production. Export round scores, standings and the competition history.
+- Share factory changes with teammates using smaller updates. Check that edits still target the selected machine after a teammate replaces equipment.
+- Compare capacity, inventory, investment and quality costs in the round review. Check material balances, delivery rates and the time each factory had to produce.
+
+[Changes since v0.1.9](https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game/compare/v0.1.9...v0.1.10)
+
 ## v0.1.9
 
 - Start new competitions with a $500 equipment budget and two minutes to build, move and configure machines before the 10-minute production round. Instructors can change the budget and preparation time or turn preparation off.

@@ -109,7 +109,7 @@ it('rejects stale team maintenance and supply forms after a teammate replaces ei
     expect((supply ? supplyHtml : serviceHtml)(state)).toContain(`name="id" value="${original.id}"`);
     form.set('id', String(original.id));
     const stale = parse(form)!;
-    expect(act(bob, { type:'remove', ...at })).toBe(true);
+    expect(act(bob, { type:'remove', ...at, id:original.id })).toBe(true);
     place(bob, supply ? 'extractor' : 'roller');
     const replacement = getEntity(state, at.x, at.y)!;
     const before = serialize(state);

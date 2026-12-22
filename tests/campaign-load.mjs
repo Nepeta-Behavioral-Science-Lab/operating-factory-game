@@ -212,7 +212,15 @@ async function run() {
   assert.equal(disconnected.length, 0, disconnected.length + ' participant sockets closed before collecting results');
   const csv = await request(api + '/results.csv?' + hostQuery, undefined, 'text');
   const [, header, ...records] = csv.trimEnd().split(/\r?\n/);
-  assert.equal(final.rows[0].winnerLayout.stations.length, 4);
+  // With a shared first place, renumbering teams across heats can change
+  // their display order. The debrief uses the first co-winner with a layout.
+  const plans = final.rows.filter(row => row.winnerLayout);
+  assert(plans.length > 0, 'Missing winning layout');
+  for (const row of plans) {
+    assert.equal(row.rank, 1);
+    assert.equal(row.winnerLayout.stations.length, 4);
+  }
+  progress('Winning layouts verified, first at display position ' + (final.rows.indexOf(plans[0]) + 1));
   const cols = header.split(',');
   if (advanced) {
     assert(cols.includes('wages_in_running') && cols.includes('orders_met'));

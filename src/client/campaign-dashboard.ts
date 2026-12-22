@@ -1,9 +1,13 @@
 import type { BoardRow, RoomInfo } from '../shared/protocol';
+import { approveResults, hostControls, restartReason, showHistory } from './competition-format';
+import { anotherRound, nextRoundLabel, roundTag, seriesTable } from './competition-series';
 import { mountDebrief } from './competition-debrief';
 import { errorText, t } from './i18n';
 import { api, forgetHost, qrSvg, type HostSeat } from './net';
+import { PRESENCE_STALE_MS, campaignHealthView, presenceText, type CampaignHealth } from './campaign-health';
+import { readinessChecks, readinessHtml } from './readiness';
 
-interface HostBoard {
+export interface HostBoard {
   room: RoomInfo;
   rows: BoardRow[];
   total: number;
@@ -11,6 +15,9 @@ interface HostBoard {
   final?: boolean;
   serverTime?: number;
   asOf?: number;
+  /** The last complete live sample, served while some rooms are slow. Never final. */
+  stale?: boolean;
+  health?: CampaignHealth;
 }
 
 interface Display {
@@ -30,6 +37,41 @@ export function standingsFreshness(ageMs?: number, received = false) {
   return { waiting: false, text: t(received ? 'standingsReceivedAgo' : 'standingsUpdatedAgo').replace('{s}', seconds) };
 }
 
+/** Rooms still waiting for a released final board. Held formal results are not delivered by design. */
+export function pendingFinal(board: Pick<HostBoard, 'room' | 'final' | 'health'>) {
+  return board.final && board.room.status === 'ended' && !board.room.resultsHeld ? board.health?.pendingFinal ?? 0 : 0;
+}
+
+/** Keep polling a released final until every room has acknowledged it. */
+export function deliveryIncomplete(board: Pick<HostBoard, 'health'>): boolean {
+  const d = board.health?.delivery;
+  return !!d && !d.held && d.confirmed < d.total;
+}
+
+/** Connection counts, the pre-start checklist and final delivery progress. Aggregates only; host view. */
+export function campaignStatusExtras(board: Pick<HostBoard, 'room' | 'health'>, esc: (s: string) => string): string {
+  const { room: r, health: h } = board;
+  if (r.status === 'cancelled') return '';
+  const presence = presenceText(h?.presence);
+  let html = presence ? `<p class="muted small" data-presence>${esc(t('healthPresence'))}: ${esc(presence)}</p>` : '';
+  if (r.status === 'lobby') {
+    const stale = !!h?.presence && h.presence.ageMs >= PRESENCE_STALE_MS;
+    html += readinessHtml(readinessChecks({
+      enrolled: r.playerCount, capacity: r.capacity, teamSize: r.teamSize,
+      online: h?.presence?.online, unknown: stale ? r.playerCount : h?.presence?.unknown, counting: h?.presence === null,
+      pendingJoins: h?.pendingJoins, roomsNotAnswering: h?.presence?.unknownHeats,
+      degraded: !!h && (h.consecutiveFailures > 0 || h.servingStale),
+      preparationSec: r.preparationSec, lockEnrollment: r.lockEnrollment,
+    }), esc);
+  }
+  const d = h?.delivery;
+  if (r.status === 'ended' && d) {
+    const text = t(d.held ? 'deliveryHeld' : 'deliveryConfirmed').replaceAll('{n}', String(d.confirmed)).replaceAll('{total}', String(d.total));
+    html += `<p class="${d.confirmed < d.total && !d.held ? 'warn ' : 'muted '}small" data-delivery>${esc(t('healthDelivery'))}: ${esc(text)}</p>`;
+  }
+  return html;
+}
+
 export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display: Display) {
   const { esc } = display;
   const base = `/api/campaigns/${encodeURIComponent(seat.code)}`;
@@ -41,7 +83,8 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
     <header class="modal-head"><div><p class="muted">${t('hostDashboard')} · ${t('campaign')}</p><h1>${esc(seat.title)}</h1></div>
       <button data-menu="host-close">${t('backToMenu')}</button></header>
     <div class="host-grid"><div class="host-status"><div data-status></div><div class="actions" data-actions></div>
-      <p class="warn" role="status" data-feedback></p></div></div>
+      <p class="warn" role="status" data-feedback></p>
+      <details class="campaign-health" data-health hidden><summary></summary><dl></dl></details></div></div>
     <h2 class="board-heading"><span data-list-heading>${t('campaignBoard')}</span><span class="board-freshness" hidden></span></h2>
     <details class="lobby-team-details" hidden><summary>${t('teamsWithPlaces')}</summary><div class="lobby-team-groups"></div></details>
     <label>${t('filterStandings')} <input type="search" data-filter></label><div data-list></div>`;
@@ -51,6 +94,7 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
   const actions = root.querySelector<HTMLElement>('[data-actions]')!;
   const feedback = root.querySelector<HTMLElement>('[data-feedback]')!;
   const list = root.querySelector<HTMLElement>('[data-list]')!;
+  const healthPanel = root.querySelector<HTMLDetailsElement>('[data-health]')!;
   const filter = root.querySelector<HTMLInputElement>('[data-filter]')!;
   const teamDetails = root.querySelector<HTMLDetailsElement>('.lobby-team-details')!;
   const teamGroups = teamDetails.querySelector<HTMLElement>('.lobby-team-groups')!;
@@ -74,6 +118,18 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
     freshness.classList.toggle('is-waiting', label.waiting);
   }
 
+  // Kept outside the status markup so an opened panel stays open across polls.
+  function renderHealth() {
+    const h = board?.health;
+    // Shown in the lobby too: connection counts help decide when to start.
+    healthPanel.hidden = !h || board!.room.status === 'cancelled';
+    if (!h || healthPanel.hidden) return;
+    const view = campaignHealthView(h);
+    healthPanel.classList.toggle('is-degraded', view.degraded);
+    healthPanel.querySelector('summary')!.textContent = `${t('healthTitle')} · ${view.summary}`;
+    healthPanel.querySelector('dl')!.innerHTML = view.rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
+  }
+
   function renderList() {
     if (!board) return;
     const { rows, room } = board;
@@ -93,7 +149,7 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
     list.innerHTML = query && !filtered.length ? `<p class="muted">${t('noMatches')}</p>`
       : display.boardTable(filtered, undefined, true, room);
     if (board.final && room.status === 'ended' && filtered.length) {
-      list.insertAdjacentHTML('afterbegin', '<div data-debrief></div>');
+      list.insertAdjacentHTML('afterbegin', seriesTable(filtered) + '<div data-debrief></div>');
       mountDebrief(list, room, filtered);
     }
   }
@@ -128,7 +184,8 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
     return `<div class="lobby-attendance"><div><strong>${room.playerCount}</strong><span>${t('studentsJoined')}</span></div>${teamsMetric}</div>`;
   }
 
-  function render() {
+  /** `list` false keeps the mounted standings and review; only the status, health and actions refresh. */
+  function render(list = true) {
     if (!board) return;
     const r = board.room;
     const state = r.status === 'lobby' ? t('statusLobby') : r.status === 'running' ? t(r.pausedAt === undefined ? 'statusRunning' : 'statusPaused')
@@ -144,7 +201,7 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
       </div>`);
     }
     const attendance = renderAttendance(board);
-    status.innerHTML = `<p>${state}${r.status === 'lobby' ? '' : ` · ${t('players')} ${r.playerCount}`}</p>${attendance}
+    status.innerHTML = `<p>${state}${r.status === 'lobby' ? '' : ` · ${t('players')} ${r.playerCount}`}</p>${attendance}${campaignStatusExtras(board, esc)}
       <div class="host-timer" data-clock>${display.timeLeft(r, clockOffset)}</div><p class="brief">${esc(display.competitionBrief(r))}</p>
       ${r.mission ? `<p class="muted small">${t(r.mission.manufacturedOnly ? 'localCounting' : 'deliveryCounting')} ${t('deliveryRanking')}</p>` : ''}
       ${r.teamSize > 1 ? `<p>${t('teamsInfo').replace('{c}', String(r.teamCount)).replace('{n}', String(r.teamSize))}</p>` : ''}
@@ -153,17 +210,23 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
       ${r.status === 'cancelled' ? `<p>${t('compCancelledHost')}</p>` : ''}
       ${r.cancellationPending ? `<p class="warn">${t('cancelPending')}</p>` : ''}
       ${r.teamSize > 1 && r.status === 'lobby' ? `<p class="muted small">${t('campaignTeams').replace('{n}', String(r.teamCount))}</p>` : ''}
-      ${r.status === 'ended' && board.final === false ? `<p class="muted small">${t('finalisingBoard')}</p>` : ''}`;
+      ${r.status === 'ended' && board.final === false ? `<p class="muted small">${t('finalisingBoard')}</p>` : ''}
+      ${board.stale && !board.final ? `<p class="warn small" data-stale>${t('standingsStale')}</p>` : ''}
+      ${!board.health?.delivery && pendingFinal(board) ? `<p class="warn small" role="status" data-final-pending>${t('finalDelivering').replace('{n}', String(pendingFinal(board)))}</p>` : ''}`;
+    renderHealth();
     const command = r.status === 'lobby' ? 'start' : r.status === 'running' ? 'end' : '';
     const playback = r.status === 'running' ? `<button data-command="${r.pausedAt === undefined ? 'pause' : 'resume'}"
       ${busy ? 'disabled' : ''}>${t(r.pausedAt === undefined ? 'pause' : 'resumeComp')}</button>` : '';
     const buttons = command ? `<button data-command="${command}" class="${command === 'start' ? 'primary big' : 'danger'}"
       ${busy || (command === 'start' && !r.playerCount) ? 'disabled' : ''}>${t(command === 'start' ? 'startComp' : 'endComp')}</button>` : '';
-    const cancel = command ? `<button data-command="cancel" ${busy ? 'disabled' : ''}>${t('cancelComp')}</button>` : '';
+    // An unscored round can still be cancelled.
+    const cancel = command || (r.status === 'ended' && (!r.competitionFormat || r.resultsHeld) && board.rows?.some(row => row.unplayed)) ? `<button data-command="cancel" ${busy ? 'disabled' : ''}>${t('cancelComp')}</button>` : '';
     const replacement = r.status === 'cancelled'
       ? `<button data-command="replace" class="primary" ${r.cancellationPending ? 'disabled' : ''}>${t('createReplacement')}</button>` : '';
     const links = r.status === 'lobby' || r.status === 'cancelled' || (r.status === 'ended' && board.final === false) ? '' : `<a class="button" href="${base}/results.csv?${auth}" download="results-${esc(seat.code)}.csv">${t('downloadCsv')}</a>`;
-    const markup = playback + buttons + cancel + links + replacement;
+    const next = board.final && !r.resultsHeld && anotherRound(r)
+      ? `<button data-command="next" class="primary big" ${busy ? 'disabled' : ''}>${nextRoundLabel(r)}</button>` : '';
+    const markup = playback + buttons + next + hostControls(r, true, busy, !!board.rows?.some(row => row.unplayed)) + cancel + links + replacement;
     if (actionMarkup !== markup) {
       actionMarkup = markup;
       actions.innerHTML = markup;
@@ -172,7 +235,7 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
     heading.parentElement!.hidden = r.status === 'cancelled';
     heading.textContent = t(r.status === 'lobby' ? 'players' : 'campaignBoard');
     renderFreshness();
-    renderList();
+    if (list) renderList();
   }
 
   async function refresh() {
@@ -182,6 +245,21 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
     try {
       const next = await api<HostBoard>(`${base}/board?${auth}`);
       if (!root.isConnected || version !== request) return;
+      // Leave a completed round's interactive review in place while checking
+      // whether another instructor tab has started the next round.
+      if (board?.final && next.final && board.room.round === next.room.round && board.room.attempt === next.room.attempt && board.room.resultsHeld === next.room.resultsHeld && board.room.status === next.room.status) {
+        if (feedback.textContent === t('boardRetry')) feedback.textContent = '';
+        // Final delivery progress and connection counts keep changing after publication.
+        if (next.health && JSON.stringify(next.health) !== JSON.stringify(board.health)) {
+          board.health = next.health;
+          render(false);
+        }
+        return;
+      }
+      if (board && (board.room.round !== next.room.round || board.room.attempt !== next.room.attempt)) {
+        endUntil = 0;
+        feedback.textContent = '';
+      }
       board = next;
       if (next.serverTime !== undefined) clockOffset = next.serverTime - Date.now();
       if (feedback.textContent === t('boardRetry') || feedback.textContent === t('boardLoading')) feedback.textContent = '';
@@ -189,7 +267,8 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
     } catch {
       if (root.isConnected && version === request) feedback.textContent = t('boardRetry');
     } finally {
-      if (root.isConnected && version === request && !board?.final) pollTimer = window.setTimeout(() => void refresh(), 5000);
+      if (root.isConnected && version === request && (!board?.final || board.room.resultsHeld || anotherRound(board.room) || deliveryIncomplete(board) || pendingFinal(board)))
+        pollTimer = window.setTimeout(() => void refresh(), 5000);
     }
   }
 
@@ -197,6 +276,10 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
   actions.addEventListener('click', async event => {
     const command = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-command]')?.dataset.command;
     if (busy || !command || !board) return;
+    if (command === 'history') return showHistory(seat, true);
+    if (command === 'release' && !approveResults()) return;
+    const reason = command === 'restart' ? restartReason() : undefined;
+    if (command === 'restart' && reason === undefined) return;
     if (command === 'cancel') return display.cancel(board.room, room => {
       if (!root.isConnected) return;
       ++request;
@@ -211,7 +294,7 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
     }
     if (command === 'end' && Date.now() > endUntil) {
       endUntil = Date.now() + 3000;
-      feedback.textContent = t('confirmEnd');
+      feedback.textContent = t(Date.now() + clockOffset < board.room.startedAt ? 'confirmEndUnplayed' : 'confirmEnd');
       return;
     }
     busy = true;
@@ -219,7 +302,11 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
     feedback.textContent = '';
     render();
     try {
-      await api(`${base}/${command}?${auth}`, {});
+      const params = new URLSearchParams(auth);
+      const { round } = roundTag(board.room);
+      if (round) params.set('round', String(round));
+      if (board.room.attempt) params.set('attempt', String(board.room.attempt));
+      await api(`${base}/${command}?${params}`, reason === undefined ? {} : { reason });
     } catch (e) {
       if (root.isConnected) feedback.textContent = e instanceof Error && e.message !== 'network' ? errorText(e.message) : t('serverUnavailable');
     } finally {
@@ -229,11 +316,11 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
     }
   });
   const clockTimer = window.setInterval(() => {
-    if (!root.isConnected || board?.final) { clearInterval(clockTimer); return; }
+    if (!root.isConnected || (board?.room.status === 'cancelled')) { clearInterval(clockTimer); return; }
     const clock = status.querySelector<HTMLElement>('[data-clock]');
     if (clock && board) clock.textContent = display.timeLeft(board.room, clockOffset);
     renderFreshness();
-    if (endUntil && Date.now() > endUntil && feedback.textContent === t('confirmEnd')) {
+    if (endUntil && Date.now() > endUntil && [t('confirmEnd'), t('confirmEndUnplayed')].includes(feedback.textContent ?? '')) {
       feedback.textContent = '';
       endUntil = 0;
     }

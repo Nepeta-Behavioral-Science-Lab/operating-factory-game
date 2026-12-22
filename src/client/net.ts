@@ -2,6 +2,7 @@
 
 import qrcode from 'qrcode-generator';
 import type { ClientMsg, ServerMsg } from '../shared/protocol';
+import { LatencyMeter } from './sync-client';
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
@@ -35,7 +36,10 @@ export class Net {
   private stopped = false;
   private attempt = 0;
   private pingTimer = 0;
+  private pingId = 0;
   status: NetStatus = 'connecting';
+  /** Round trips of pings (negative keys) and, from the caller, acknowledged actions. */
+  readonly latency = new LatencyMeter();
 
   constructor(
     private url: string,
@@ -53,14 +57,24 @@ export class Net {
     this.ws = ws;
     ws.onopen = () => {
       this.attempt = 0;
+      this.latency.reset();
       this.setStatus('open');
       clearInterval(this.pingTimer);
-      this.pingTimer = window.setInterval(() => this.send({ t: 'ping' }), 25000);
+      // Older servers ignore the id and send no pong, so no latency is shown.
+      const ping = () => {
+        const id = ++this.pingId;
+        this.latency.begin(-id, performance.now());
+        this.send({ t: 'ping', id });
+      };
+      ping();
+      this.pingTimer = window.setInterval(ping, 25000);
     };
     ws.onmessage = (e) => {
       if (this.stopped || this.ws !== ws) return;
       try {
-        this.onMessage(JSON.parse(e.data as string) as ServerMsg);
+        const m = JSON.parse(e.data as string) as ServerMsg;
+        if (m.t === 'pong') return this.latency.end(-m.id, performance.now());
+        this.onMessage(m);
       } catch {
         /* ignore malformed messages */
       }

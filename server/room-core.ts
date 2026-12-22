@@ -1,3 +1,4 @@
+import { roundResult, scoreSeries, type RoundResult } from './series';
 // Competition room logic with no Cloudflare dependencies, so it can be unit tested.
 // The Durable Object in worker.ts stores and loads this state and handles the sockets.
 //
@@ -11,20 +12,36 @@
 // idle room costs nothing. All players use the same map and random seed.
 
 import {
-  DEFAULT_DATA, STARTER_MAP, applyAction, applyPreparationAction, createGame, kpis, startAtTier, step, withExpansion,
+  DEFAULT_DATA, STARTER_MAP, applyAction, applyPreparationAction, createGame, kpis, placementNonceError, sameActionTargets, STALE_TARGET, startAtTier, step, withExpansion,
   type Action, type ExpansionLayout, type GameState,
 } from '../src/engine';
-import { beginTrace, finalDebrief, ROUND_INTERVALS, sampleRound, type RoundTrace } from './debrief';
+import { roundFlow } from '../src/shared/round-flow';
+import { lifetimeCells, lifetimeHead, measureCells, measureHead } from './measures-csv';
+import { beginTrace, finalDebrief, recordInvestment, ROUND_INTERVALS, sampleRound, type RoundTrace } from './debrief';
 import type { MapDef } from '../src/engine/map';
 import {
   missionDelivered, MIN_GOOD_SALES, requiresChallenge, CODE_ALPHABET, MAX_PLAYERS, TEAM_CODE_LENGTH, TICK_MS, normaliseTeamCode, validName,
-  type BoardRow, type DeliveryMission, type RoomInfo, type RoomStatus, type TeamInfo,
+  automationLocked, UNPLAYED_APPROVAL_ERROR, type BoardRow, type DeliveryMission, type LateKind, type RoomInfo, type RoomStatus, type TeamInfo,
 } from '../src/shared/protocol';
 
+export const AUTOMATED_ERROR = 'Production is automated. Edits are only allowed during preparation.';
 const data = DEFAULT_DATA;
 export const MAPS: Record<string, MapDef> = { [STARTER_MAP.id]: STARTER_MAP };
 
 export interface RoomMeta {
+  round?: number;
+  /** Opt-in formal format. Missing means classroom. */
+  competitionFormat?: RoomInfo['competitionFormat'];
+  /** Voided and restarted attempts. Never decreases, so stale commands can be recognised. Missing means 0. */
+  attempt?: number;
+  /** The attempt token when the current round began. Missing means 0. */
+  attemptBase?: number;
+  /** Formal formats: the instructor approved the current round's results. */
+  resultsReleased?: boolean;
+  /** Formal formats: no new seats after a restart or a later round. */
+  rosterFixed?: boolean;
+  rounds?: RoomInfo['rounds'];
+  past?: RoundResult[];
   scenario?: RoomInfo['scenario'];
   assistance?: RoomInfo['assistance'];
   campaignCode?: string;
@@ -37,6 +54,9 @@ export interface RoomMeta {
   mapId: string;
   durationSec: number;
   preparationSec?: number;
+  /** Close new seats at the scheduled production start. Existing seats may always reconnect. */
+  lockEnrollment?: boolean;
+  automatedProduction?: boolean;
   mission?: DeliveryMission;
   scoring?: RoomInfo['scoring'];
   challenge?: RoomInfo['challenge'];
@@ -61,6 +81,9 @@ export interface RoomMeta {
   layout?: ExpansionLayout;
   /** Defect rate of every processing machine; missing (rooms made before it) means no defects. */
   defectRate?: number;
+  /** Latest simulated tick of the current round. Factories not saved since then are replayed
+   *  to it after a restart. Missing (lobby, or rooms saved before it) means no replay. */
+  observedTick?: number;
   /** Credit for materials below zero cash; missing (rooms made before it) means none. */
   creditLimit?: number;
 }
@@ -99,7 +122,7 @@ function randomCode(len: number): string {
 type ShipmentPlan = { units: number; stations: NonNullable<BoardRow['winnerLayout']>['stations']; fromStock?: true };
 interface CompetitionFactory extends GameState {
   /** Private sample checkpoint persisted alongside the factory. */
-  roundTrace?: RoundTrace;
+  roundTrace?: RoundTrace & { entryTick?: number };
   /** Stored alongside the engine state so a reload restores the first finish and its deliveries together. */
   missionFinishTick?: number;
   /** Private checkpoint of the most recent productive layout before an edit. */
@@ -177,6 +200,18 @@ export class RoomCore {
   states = new Map<string, CompetitionFactory>();
   /** Factories whose state changed since it was last saved. */
   dirty = new Set<string>();
+  /** Dirty factories changed by more than deterministic simulation (a new factory, or an
+   *  edit, even a rejected one). Replay cannot rebuild them, so every save writes them. */
+  edited = new Set<string>();
+  /** The tick of each factory's stored state. */
+  savedTicks = new Map<string, number>();
+
+  /** The latest tick any factory has simulated. Boards never go back from it. */
+  get latestTick(): number {
+    let tick = 0;
+    for (const s of this.states.values()) tick = Math.max(tick, s.tick);
+    return tick;
+  }
 
   constructor(meta: RoomMeta) {
     this.meta = meta;
@@ -304,13 +339,17 @@ export class RoomCore {
   info(forHost: boolean, online: Set<string> = new Set()): RoomInfo {
     const m = this.meta;
     return {
-      code: m.code,
+      code: m.code, round: m.round, rounds: m.rounds,
       ...(m.campaignCode && { campaignCode: m.campaignCode, campaignBoardPush: true }),
+      ...(m.competitionFormat && { competitionFormat: m.competitionFormat }),
+      ...(m.attempt && { attempt: m.attempt, roundAttempt: this.roundAttempt }),
+      ...(this.resultsHeld && { resultsHeld: true }),
       title: m.title,
       status: m.status,
       mapId: m.mapId,
       durationSec: m.durationSec,
       preparationSec: m.preparationSec,
+      lockEnrollment: m.lockEnrollment, automatedProduction: m.automatedProduction,
       assistance: m.assistance ?? 'standard',
       ...(m.mission && { mission: m.mission }),
       ...(m.scoring && { scoring: m.scoring }),
@@ -359,6 +398,15 @@ export class RoomCore {
     if (this.meta.status === 'cancelled') return { ok: false, error: 'This competition was cancelled.' };
     if (this.meta.status === 'ended' || this.meta.frozenAt !== undefined || this.timeUp(now)) {
       return { ok: false, error: 'This competition has ended.' };
+    }
+    // Campaigns decide admission when the coordinator reserves a seat. A
+    // previously reserved request may reach this heat after the deadline.
+    if (!this.meta.campaignCode && this.meta.status === 'running' && this.meta.lockEnrollment &&
+        (this.meta.pausedAt ?? now) >= this.meta.startedAt) {
+      return { ok: false, error: 'Enrollment closed at production start. Rejoin with your saved seat.' };
+    }
+    if (!this.meta.campaignCode && this.meta.competitionFormat && this.meta.rosterFixed) {
+      return { ok: false, error: 'The roster is fixed for this competition. Rejoin with your saved seat.' };
     }
     if (this.players.size >= this.capacity) return { ok: false, error: 'This room is full.' };
     const base = validName(rawName);
@@ -477,9 +525,11 @@ export class RoomCore {
     }
     // A late joiner starts with an empty factory at the current room time.
     s.tick = this.clockTick(now);
-    s.roundTrace = beginTrace(s, this.meta, true);
+    // Later teammates share the original factory's production time.
+    s.roundTrace = { ...beginTrace(s, this.meta, true), entryTick: s.tick };
     this.states.set(id, s);
     this.dirty.add(id);
+    this.edited.add(id);
   }
 
   /**
@@ -505,6 +555,103 @@ export class RoomCore {
     this.meta.status = 'running';
     this.meta.startedAt = productionAt;
     for (const p of this.players.values()) this.newFactory(p.id, Math.max(now, p.joinedAt));
+    return null;
+  }
+
+  /** Keep seats, factory IDs and team membership. Each factory is rebuilt by start(). */
+  resetRound(round: number | undefined, seed: number) {
+    this.states.clear();
+    this.dirty.clear();
+    this.edited.clear();
+    this.savedTicks.clear();
+    const m = this.meta;
+    m.status = 'lobby';
+    m.startedAt = m.endedAt = 0;
+    delete m.observedTick;
+    delete m.frozenAt;
+    delete m.pausedAt;
+    delete m.resultsReleased;
+    m.round = round;
+    m.seed = seed;
+    if (m.scenario) m.scenario = { ...m.scenario, seed };
+  }
+
+  nextRound(now: number, completed: number): string | null {
+    const m = this.meta;
+    if (m.campaignCode || m.status !== 'ended' || completed !== (m.round ?? 1) || completed >= (m.rounds ?? 1)) {
+      return 'Round unavailable.';
+    }
+    if (this.resultsHeld) return 'Release the results before the next round.';
+    const seed = m.scenario?.seed ?? m.seed;
+    (m.past ??= []).push(roundResult(this.leaderboard(), seed));
+    this.resetRound(completed + 1, (seed + 1) >>> 0);
+    // The token keeps increasing so stale commands stay fenced. The display restarts at the first attempt.
+    if (m.attempt) m.attemptBase = m.attempt;
+    if (m.competitionFormat) m.rosterFixed = true;
+    return this.start(now, true);
+  }
+
+  /** Voided attempts within the current round only, for display. */
+  get roundAttempt(): number {
+    return Math.max(0, (this.meta.attempt ?? 0) - (this.meta.attemptBase ?? 0));
+  }
+
+  /** Formal formats hold an ended round's results until the instructor releases them. */
+  get resultsHeld(): boolean {
+    return !!this.meta.competitionFormat && this.meta.status === 'ended' && !this.meta.resultsReleased;
+  }
+
+  /** The round ended before production ran, so nobody was scored (matches voidUnplayedRound). */
+  get unplayedRound(): boolean {
+    if (this.meta.status !== 'ended') return false;
+    let rows = 0;
+    for (const [id, s] of this.states) {
+      if (!this.teams.has(id) && !this.players.has(id)) continue;
+      if (s.tick !== 0) return false;
+      rows++;
+    }
+    return rows > 0;
+  }
+
+  /** An ended competition may only be cancelled while its round is unplayed and its results unapproved. */
+  endedCancelError(): string | null {
+    const m = this.meta;
+    if (m.status !== 'ended') return null;
+    if (m.competitionFormat && m.resultsReleased) return 'Released results cannot be cancelled.';
+    return this.unplayedRound ? null : 'This competition has ended.';
+  }
+
+  /** Void the current round and replay it with the same seats, teams and seed. The voided
+   * attempt consumes no series points. A new attempt number fences stale client actions. */
+  restartError(): string | null {
+    const m = this.meta;
+    if (m.campaignCode) return 'Use the campaign dashboard.';
+    if (m.status !== 'running' && m.status !== 'ended') return 'There is no round to restart.';
+    if (m.competitionFormat && m.status === 'ended' && m.resultsReleased) return 'Released results cannot be voided.';
+    return null;
+  }
+
+  restartRound(now: number): string | null {
+    const m = this.meta;
+    const err = this.restartError();
+    if (err) return err;
+    this.voidAttempt(m.round, m.scenario?.seed ?? m.seed);
+    return this.start(now, true);
+  }
+
+  /** Shared by standalone rooms and campaign heats. Seats and team membership are kept. */
+  voidAttempt(round: number | undefined, seed: number, attempt = (this.meta.attempt ?? 0) + 1) {
+    this.resetRound(round, seed);
+    this.meta.attempt = attempt;
+    if (this.meta.competitionFormat) this.meta.rosterFixed = true;
+  }
+
+  releaseResults(): string | null {
+    if (!this.meta.competitionFormat) return 'Classroom results are released automatically.';
+    if (this.meta.status !== 'ended') return 'The round has not ended.';
+    // Approval would make an unscored round official. Void and replay it, or cancel, instead.
+    if (!this.meta.resultsReleased && this.unplayedRound) return UNPLAYED_APPROVAL_ERROR;
+    this.meta.resultsReleased = true;
     return null;
   }
 
@@ -547,29 +694,39 @@ export class RoomCore {
   }
 
   /** The client tick describes its prediction. Only server receipt time can advance production. */
-  act(playerId: string, action: Action, _proposedTick: number, now: number, preparing = false): { ok: boolean; error?: string; tick: number; factory?: string } {
+  act(playerId: string, action: Action, _proposedTick: number, now: number, preparing = false): { ok: boolean; error?: string; tick: number; factory?: string; nonce?: string; late?: LateKind } {
     const id = this.factoryOf(playerId) ?? '';
     const s = this.states.get(id);
     if (this.meta.status !== 'running' || !s) return { ok: false, error: 'The competition is not running.', tick: s?.tick ?? 0 };
     if (this.meta.pausedAt !== undefined) return { ok: false, error: 'The competition is paused.', tick: s.tick };
     const clock = this.clockTick(now);
-    if (clock >= this.durationTicks) return { ok: false, error: 'Time is up.', tick: s.tick };
+    if (clock >= this.durationTicks) return { ok: false, error: 'Time is up.', tick: s.tick, late: 'end' };
     this.advance(id, clock);
     // A delayed planning sale must never become a production sale. Even during
     // tick zero the deadline is authoritative, regardless of the client's clock.
+    if (automationLocked(this.meta, now)) return { ok: false, error: AUTOMATED_ERROR, tick: s.tick, late: 'preparation' };
     const planning = !!this.meta.preparationSec && now < this.meta.startedAt && s.tick === 0;
     if (!action || typeof action.type !== 'string') {
       return { ok: false, error: 'Invalid action.', tick: s.tick };
     }
     if (preparing && !planning) {
-      return { ok: false, error: 'Preparation has ended. Check your layout before continuing.', tick: s.tick };
+      // Received after the cutoff, whatever the client's clock said when it was sent.
+      return { ok: false, error: 'Preparation has ended. Check your layout before continuing.', tick: s.tick, late: 'preparation' };
     }
+    if (!sameActionTargets(s, action, this.teamMode)) return { ok: false, error: STALE_TARGET, tick: s.tick };
+    const nonceError = placementNonceError(s, action);
+    if (nonceError) return { ok: false, error: nonceError, tick: s.tick };
     // Geometry stays fixed between edits. Save it only on the first edit after
     // qualifying sales, never on each tick, shipment, or subsequent teardown.
     if (layoutEdits.has(action?.type)) rememberLayout(s, this.meta);
+    const spent = s.stats.capitalSpent ?? 0;
     const r = planning ? applyPreparationAction(s, data, action) : applyAction(s, data, action);
     this.dirty.add(id);
-    return r.ok ? { ok: true, tick: s.tick, factory: id } : { ok: false, error: r.error, tick: s.tick };
+    this.edited.add(id);
+    if (r.ok) recordInvestment(s.roundTrace, s.tick, spent, s.stats.capitalSpent ?? 0);
+    // Echo the stored placement nonce so the client can release commands that depend on it.
+    const placed = r.ok && action.type === 'place' ? s.entities[s.occ[action.y * s.width + action.x]]?.nonce : undefined;
+    return r.ok ? { ok: true, tick: s.tick, factory: id, ...(placed && { nonce: placed }) } : { ok: false, error: r.error, tick: s.tick };
   }
 
   cancel(now: number) {
@@ -626,6 +783,7 @@ export class RoomCore {
       const lead = s.stats.manufacturedLeadTicks;
       const round = {
         elapsedTicks: s.tick, inventoryTicks: s.stats.wipIntegral,
+        participationTicks: s.roundTrace?.entryTick == null ? undefined : s.tick - s.roundTrace.entryTick,
         capitalSpent: s.stats.capitalSpent,
         operatingProfit: Math.round(k.operatingProfit * 100) / 100,
         manufacturedReturns: item ? s.stats.manufacturedReturnsByItem?.[item] ?? 0 : s.stats.manufacturedReturns ?? 0,
@@ -634,17 +792,19 @@ export class RoomCore {
       rows.push({
         id,
         ...(this.meta.status === 'ended' && { debrief: finalDebrief(s, this.meta, s.roundTrace) }),
+        roundFlow: roundFlow(s, this.meta),
         costs: { ...round, materialCost, purchaseCost, runningCost, holdingCost, returnsCost, buildCost, made, defectsMade, scrapped, exits,
           ...(s.rules.advanced && {
             wages: s.stats.wageCost ?? 0, electricity: s.stats.energyCost ?? 0,
             kWh: s.stats.energyKWh ?? 0, kgCO2: s.stats.emissionsKg ?? 0,
             stock: s.market?.stock.length ?? 0, ordersCompleted: s.market?.completed ?? 0, ordersMissed: s.market?.missed ?? 0,
+            eligibleOrders: (s.market?.completed ?? 0) + (s.market?.missed ?? 0),
           }) },
         name: team ? `Team ${team.no}` : p!.name,
         ...(team ? { teamNo: team.no, members: this.members(id).map((m) => this.players.get(m)!.name) } : {}),
         rank: 0,
-        // Apply the refund rate to total equipment cost before rounding the score.
-        netWorth: Math.round(worth.cash + worth.equipment + worth.land),
+        // Apply the refund rate to total equipment cost before rounding the score to cents.
+        netWorth: cents(worth.cash + worth.equipment + worth.land),
         worth,
         ...(this.meta.mission && {
           mission: {
@@ -653,8 +813,10 @@ export class RoomCore {
           },
         }),
         ...(!this.meta.mission && competitionScore(this.meta.scoring, s, k.profit, round, challenge)),
-        revenue: Math.round(k.revenue),
-        profit: Math.round(k.profit),
+        // Exact to the cent for reports. Ranking never uses it (see rankBoardRows).
+        revenue: cents(k.revenue),
+        // Cash change ranks to the cent, so nearly identical lines do not tie by rounding.
+        profit: cents(k.profit),
         throughputPerMin: Math.round(k.throughputPerMin * 10) / 10,
         wip: k.wip,
         leadSec: Math.round(k.avgLeadSec * 10) / 10,
@@ -666,7 +828,11 @@ export class RoomCore {
       });
     }
     rankBoardRows(rows, this.meta.mission, this.meta.scoring);
-    if (this.meta.status === 'ended' && rows[0]?.rank === 1) {
+    const unplayed = this.meta.status === 'ended' && voidUnplayedRound(rows);
+    if (this.meta.status === 'ended' && !this.meta.campaignCode && (this.meta.rounds ?? 1) > 1) {
+      scoreSeries(rows, this.meta.scenario?.seed ?? this.meta.seed, this.meta.past);
+    }
+    if (this.meta.status === 'ended' && !unplayed && rows[0]?.rank === 1 && !noMissionFinisher(rows)) {
       const winner = this.states.get(rows[0].id)!;
       const stations = stationsOf(winner);
       rows[0].winnerLayout = { floors: winner.floors, stations };
@@ -684,6 +850,30 @@ export class RoomCore {
 }
 
 const sumCounts = (items: Record<string, number>) => Object.values(items).reduce((sum, n) => sum + n, 0);
+const cents = (n: number) => Math.round(n * 100) / 100;
+
+/** Production never ran (ended during preparation or at tick zero): nobody is ranked,
+ * scored or awarded series points. Returns whether the round was void. Older rows
+ * without elapsed time are never voided. */
+export function voidUnplayedRound(rows: BoardRow[]): boolean {
+  if (!unplayedRows(rows)) return false;
+  for (const r of rows) {
+    r.rank = 0;
+    r.unplayed = true;
+    if (r.score !== undefined) r.score = null;
+    delete r.winnerLayout;
+    delete r.productiveLayout;
+  }
+  return true;
+}
+
+/** The condition voidUnplayedRound applies, without changing the rows. */
+export const unplayedRows = (rows: readonly BoardRow[]) => rows.length > 0 && rows.every(r => r.costs?.elapsedTicks === 0);
+
+/** A delivery race where nobody reached the target has progress ranks but no winner. */
+export function noMissionFinisher(rows: BoardRow[]): boolean {
+  return rows.some(r => r.mission) && rows.every(r => !r.mission || r.mission.finishTick === null);
+}
 type RoundTotals = Pick<NonNullable<BoardRow['costs']>,
   'elapsedTicks' | 'inventoryTicks' | 'manufacturedReturns' | 'capitalSpent' | 'manufacturedLeadTicks' | 'operatingProfit'>;
 
@@ -712,26 +902,35 @@ function scoreBasis(mode: RoomMeta['scoring'], good: number | undefined, totals?
   }
 }
 
+// For a required percentage q, (100 - q) × good must cover q × returns.
+// Use actual product counts even when no good units have shipped yet.
+function challengeGap(target: NonNullable<RoomMeta['challenge']>, good: number, returned: number) {
+  const q = target.minQuality;
+  if (q === 100 && returned > 0) return null;
+  const minimumGood = q === 100 ? 0 : Math.ceil(q * returned / (100 - q));
+  return Math.max(0, Math.max(target.quantity, minimumGood) - good);
+}
+
 function competitionScore(mode: RoomMeta['scoring'], state: GameState, profit: number,
     totals: RoundTotals, challenge?: RoomMeta['challenge']): Partial<BoardRow> {
   if (!mode || mode === 'worth') return {};
-  if (mode === 'profit') return { score: Math.round(profit) };
+  if (mode === 'profit') return { score: cents(profit) };
   if (mode === 'operating' && !challenge) return { score: totals.operatingProfit };
   const local = state.stats.manufacturedSold ?? {};
   const good = challenge ? local[challenge.item] ?? 0 : sumCounts(local);
   const shipments = good + (totals.manufacturedReturns ?? 0);
   const qualityPct = shipments ? 100 * good / shipments : undefined;
-  const required = challenge?.quantity ?? (mode === 'quality' || mode === 'efficiency' ? MIN_GOOD_SALES : 0);
+  const additionalGoodRequired = challenge && challengeGap(challenge, good, totals.manufacturedReturns ?? 0);
+  const required = mode === 'quality' || mode === 'efficiency' ? MIN_GOOD_SALES : 0;
   const basis = scoreBasis(mode, good, totals, challenge?.quantity);
-  const eligible = good >= required
+  const eligible = (challenge ? additionalGoodRequired === 0 : good >= required)
     && (mode !== 'roi' || good >= MIN_GOOD_SALES)
-    && (!challenge || 100 * good >= shipments * challenge.minQuality)
     && ((mode !== 'roi' && mode !== 'balanced') || (totals.capitalSpent ?? 0) > 0)
     && (challenge || !requiresChallenge(mode));
   const score = eligible && basis?.denominator
     ? Number(basis.numerator) * basis.multiplier / Number(basis.denominator)
     : mode === 'throughput' && !challenge ? 0 : null;
-  return { manufacturedSold: good, score, ...(challenge && { qualityPct }) };
+  return { manufacturedSold: good, score, ...(challenge && { qualityPct, additionalGoodRequired }) };
 }
 
 function compareRatios(mode: RoomMeta['scoring'], a: BoardRow, b: BoardRow) {
@@ -755,7 +954,10 @@ export function rankBoardRows(rows: BoardRow[], mission?: DeliveryMission, mode:
     if (unqualified(a) || unqualified(b)) return Number(unqualified(a)) - Number(unqualified(b));
     return direction * compareRatios(mode, a, b) || (b.manufacturedSold ?? 0) - (a.manufacturedSold ?? 0);
   };
-  rows.sort((a, b) => score(a, b) || (mission ? 0 : b.revenue - a.revenue) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  // Revenue only orders the display of tied rows. Whole dollars keep the order used
+  // before revenue was reported in cents; score() alone decides shared ranks.
+  rows.sort((a, b) => score(a, b) || (mission ? 0 : Math.round(b.revenue) - Math.round(a.revenue))
+    || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   rows.forEach((r, i) => { r.rank = unqualified(r) ? 0 : i > 0 && score(r, rows[i - 1]) === 0 ? rows[i - 1].rank : i + 1; });
   return rows;
 }
@@ -766,8 +968,12 @@ export function studentRows(rows: BoardRow[], final: boolean): BoardRow[] {
   return rows.map(({ condition, goodSold, ...visible }) => {
     if ('costs' in visible) delete visible.costs;
     delete visible.debrief;
+    delete visible.roundFlow;
     if ('winnerLayout' in visible) delete visible.winnerLayout;
     if ('productiveLayout' in visible) delete visible.productiveLayout;
+    // Held results keep official placings only. Operating results wait for release.
+    if (visible.series) visible.series = { ...visible.series,
+      rounds: visible.series.rounds.map(({ seed, rank, points }) => ({ seed, rank, points })) };
     return visible;
   });
 }
@@ -779,7 +985,7 @@ export function resultsCsv(core: RoomCore, rows: BoardRow[]): string {
   return boardCsv(core.meta, rows, seats);
 }
 
-export function boardCsv(meta: Pick<RoomMeta, 'title' | 'code' | 'durationSec' | 'preparationSec' | 'teamSize' | 'mission' | 'scoring' | 'challenge' | 'scenario' | 'defectRate'>, rows: BoardRow[], seats: ReadonlyMap<string, number>): string {
+export function boardCsv(meta: Pick<RoomMeta, 'title' | 'code' | 'durationSec' | 'preparationSec' | 'teamSize' | 'mission' | 'scoring' | 'challenge' | 'scenario' | 'defectRate' | 'round' | 'rounds'>, rows: BoardRow[], seats: ReadonlyMap<string, number>): string {
   const teamMode = (meta.teamSize ?? 1) > 1;
   const esc = (v: string | number) => {
     let s = String(v);
@@ -790,11 +996,18 @@ export function boardCsv(meta: Pick<RoomMeta, 'title' | 'code' | 'durationSec' |
   };
   const head = ['rank', 'name', 'net_worth', 'revenue', 'profit', 'throughput_per_min', 'wip', 'avg_lead_time_sec', 'machines', 'defects_returned', 'defects_caught'];
   head.push('cash', 'equipment_resale', 'land', 'raw_materials', 'purchases', 'running', 'holding', 'returns', 'net_construction', 'made', 'defects_made', 'scrapped', 'good_sold');
+  // Keep the original throughput and lead columns for existing gradebooks.
+  head.push('recent_window_seconds', 'recent_all_throughput_per_min', 'recent_all_avg_lead_time_sec',
+    'round_eligible_deliveries', 'round_eligible_throughput_per_min', 'round_eligible_avg_lead_time_sec');
   const advanced = rows.some(r=>r.costs?.stock !== undefined);
   if (advanced) head[head.indexOf('wip')] = 'on_site_inventory';
   if (advanced) head.push('wages_in_running','power_in_running','kwh','kg_co2e','finished_stock','orders_met','orders_missed');
+  head.push('factory_entry_seconds', 'participation_seconds');
+  if (advanced) head.push('eligible_orders');
   head.push('seat', 'elapsed_seconds', 'round_mean_inventory', 'manufactured_returns');
   head.push('operating_profit', 'capital_spent', 'inventory_unit_ticks', 'manufactured_lead_ticks');
+  // Final measures after the always-present columns. Blank means not measured.
+  head.push(...measureHead);
   const budget = meta.scenario?.capitalBudget;
   if (budget != null) head.push('capital_budget');
   const mission = meta.mission;
@@ -806,7 +1019,13 @@ export function boardCsv(meta: Pick<RoomMeta, 'title' | 'code' | 'durationSec' |
   if (custom) head.push('scoring', 'score', 'manufactured_good_sales', 'eligible');
   const ratio = custom && meta.scoring !== 'profit';
   if (ratio) head.push('score_numerator', 'score_denominator', 'score_multiplier');
+  const rounds = meta.rounds ?? 1;
+  if (rounds > 1) {
+    head.push('round', 'series_rank', 'series_points');
+    for (let i = 1; i <= rounds; i++) head.push(`round_${i}_seed`, `round_${i}_rank`, `round_${i}_points`);
+  }
   if (teamMode) head.push('members');
+  head.push(...lifetimeHead);
   const lines = rows.map((r) => {
     const cells: (string | number)[] = [r.rank || '', r.name, r.netWorth, r.revenue, r.profit, r.throughputPerMin, r.wip, r.throughputPerMin ? r.leadSec : '', r.machines, r.defectsReturned, r.defectsCaught];
     const c = r.costs;
@@ -814,12 +1033,19 @@ export function boardCsv(meta: Pick<RoomMeta, 'title' | 'code' | 'durationSec' |
     cells.push(amount(r.worth?.cash), amount(r.worth?.equipment), amount(r.worth?.land),
       amount(c?.materialCost), amount(c?.purchaseCost), amount(c?.runningCost), amount(c?.holdingCost),
       amount(c?.returnsCost), amount(c?.buildCost), c?.made ?? '', c?.defectsMade ?? '', c?.scrapped ?? '', c?.exits ?? '');
+    cells.push(c?.elapsedTicks == null ? '' : Math.min(60, c.elapsedTicks / data.tickRate),
+      r.throughputPerMin, r.throughputPerMin ? r.leadSec : '',
+      r.roundFlow?.deliveries ?? '', r.roundFlow?.throughputPerMin ?? '', r.roundFlow?.leadSec ?? '');
     if (advanced) cells.push(amount(c?.wages), amount(c?.electricity), amount(c?.kWh), amount(c?.kgCO2),
       c?.stock ?? '', c?.ordersCompleted ?? '', c?.ordersMissed ?? '');
+    cells.push(c?.participationTicks == null || c.elapsedTicks == null ? '' : (c.elapsedTicks - c.participationTicks) / data.tickRate,
+      c?.participationTicks == null ? '' : c.participationTicks / data.tickRate);
+    if (advanced) cells.push(c?.eligibleOrders ?? '');
     const seat = r.teamNo !== undefined ? 'T' + r.teamNo : seats.has(r.id) ? 'S' + seats.get(r.id) : '';
     cells.push(seat, c?.elapsedTicks == null ? '' : c.elapsedTicks / data.tickRate,
       c?.elapsedTicks && c.inventoryTicks != null ? c.inventoryTicks / c.elapsedTicks : '', c?.manufacturedReturns ?? '');
     cells.push(c?.operatingProfit ?? '', c?.capitalSpent ?? '', c?.inventoryTicks ?? '', c?.manufacturedLeadTicks ?? '');
+    cells.push(...measureCells(r));
     if (budget != null) cells.push(budget);
     if (challenge) cells.push(challenge.item, challenge.quantity, challenge.minQuality, r.qualityPct ?? '');
     if (mission && r.mission) {
@@ -832,7 +1058,15 @@ export function boardCsv(meta: Pick<RoomMeta, 'title' | 'code' | 'durationSec' |
       const basis = scoreBasis(meta.scoring, r.manufacturedSold, c, meta.challenge?.quantity);
       cells.push(basis?.numerator.toString() ?? '', basis?.denominator.toString() ?? '', basis?.multiplier ?? '');
     }
+    if (rounds > 1) {
+      cells.push(meta.round ?? 1, r.series?.rank || '', r.series?.points ?? '');
+      for (let i = 0; i < rounds; i++) {
+        const result = r.series?.rounds[i];
+        cells.push(result?.seed ?? '', result?.rank || '', result?.points ?? '');
+      }
+    }
     if (teamMode) cells.push((r.members ?? []).join('; '));
+    cells.push(...lifetimeCells(r));
     return cells.map(esc).join(',');
   });
   const format = teamMode ? `, teams of up to ${meta.teamSize}` : ', solo';

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { RoomCore, resultsCsv, type RoomMeta } from '../server/room-core';
+import { lifetimeHead } from '../server/measures-csv';
 import { DEFAULT_DATA, getEntity, type Action, type GameState } from '../src/engine';
 
 const T0 = 1_000_000;
@@ -307,8 +308,11 @@ describe('delivery mission standings', () => {
     ]);
     const csv = resultsCsv(room, board).trimEnd().split('\n');
     expect(csv[1]).toContain('mission_item,mission_target,delivered,finish_seconds');
-    expect(csv[2]).toMatch(/,steel_sheet,2,2,10\.1$/);
-    expect(csv.at(-1)).toMatch(/,steel_sheet,2,0,$/);
+    // Lifetime measures and revenue_cents follow every earlier column.
+    const earlier = (line: string) => line.split(',').slice(0, -lifetimeHead.length).join(',');
+    expect(csv[1].endsWith(',finish_seconds,' + lifetimeHead.join(','))).toBe(true);
+    expect(earlier(csv[2])).toMatch(/,steel_sheet,2,2,10\.1$/);
+    expect(earlier(csv.at(-1)!)).toMatch(/,steel_sheet,2,0,$/);
   });
 
   it('scores the last tick, stops at an early end, and ignores proposed clock skew', () => {

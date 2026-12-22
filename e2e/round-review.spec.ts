@@ -22,6 +22,7 @@ for (const lang of ['en','zh'] as const) {
     room.act(ids[1],{type:'setRate',x:1,y:2,perMin:40},0,start);
     const id=Object.values(room.states.get(ids[2])!.entities).find(e=>e.type==='extractor')!.id;
     expect(room.act(ids[2],{type:'setBatch',x:1,y:2,id,size:2,intervalSec:3},0,start).ok).toBe(true);
+    expect(room.act(ids[0],{type:"upgrade",x:3,y:2},0,start+300000).ok).toBe(true);
     const live=room.infoFor(ids[0]);
     room.end(start+600000);
     const rows=room.leaderboard();
@@ -56,10 +57,30 @@ for (const lang of ['en','zh'] as const) {
     await expect(review.locator('article').last()).toContainText('Paced');
     await expect(review.locator('article').last()).toContainText('40');
     await expect(review.locator('.review-formula').last()).toContainText('9.047');
-    await review.locator('summary').click();
-    await expect(review.locator('.review-prompts li')).toHaveCount(3);
+    await expect(review.locator('.review-analysis')).toHaveCount(9);
+    await expect(review.locator('[data-ranking]')).toContainText('160');
+    await expect(review).toContainText(lang==='en'?'Lifetime utilization':'全期稼動率');
+    await expect(review).toContainText(lang==='en'?'Spot sales at reduced price':'現貨降價銷售');
+    await expect(review).toContainText(lang==='en'?'Holding cost by stage':'各階段持有成本');
+    await expect(review.locator('.review-materials')).toHaveCount(2);
+    await expect(review).toContainText(lang==='en'?'Little’s Law check':'利特爾法則檢核');
+    await expect(review).toContainText(lang==='en'?'Participation mean inventory':'參與期間平均存貨');
+    for (const detail of await review.locator('.review-analysis').all()) {
+      await detail.locator(':scope > summary').click();
+      await expect(detail.locator('.review-pair > section')).toHaveCount(2);
+    }
+    await expect(review.locator('.review-analysis').nth(1)).toContainText('$400');
+    await expect(review.locator(".review-analysis table caption").first()).toContainText("5:00");
+    await review.locator(".review-analysis").first().locator("section summary").first().click();
+    await review.locator('.review-prompts summary').click();
+    await expect(review.locator('.review-prompts li')).toHaveCount(4);
+    await expect(review.locator('.review-prompts li').last()).toContainText(lang==='en'?'most holding cost':'持有成本最高');
     await review.scrollIntoViewIfNeeded();
-    if (process.env.SHOT_DIR) await review.screenshot({path:process.env.SHOT_DIR+'/review-'+lang+'.png'});
+    if (process.env.SHOT_DIR) {
+      // Keep the entire review within the scrollable results dialog for capture.
+      await page.setViewportSize({width:1600,height:4800});
+      await review.screenshot({path:process.env.SHOT_DIR+'/review-'+lang+'.png'});
+    }
     await page.setViewportSize({width:390,height:840});
     expect(await review.evaluate(e=>e.scrollWidth<=e.clientWidth+1)).toBe(true);
   });

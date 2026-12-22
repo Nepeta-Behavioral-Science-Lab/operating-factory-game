@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { RoomCore, resultsCsv, type RoomMeta } from '../server/room-core';
+import { lifetimeHead } from '../server/measures-csv';
 import { teamSettingsError } from '../src/shared/protocol';
 import { getEntity, type Action } from '../src/engine';
 
@@ -140,7 +141,8 @@ describe('shared team factory', () => {
     expect(rows).toHaveLength(2);
     expect(rows[0]).toMatchObject({ id: 'T1', name: 'Team 1', teamNo: 1, members: ['Amy', 'Ben'] });
     const csv = resultsCsv(r, rows);
-    expect(csv.split('\n')[1]).toMatch(/,members$/);
+    // Members stay after the earlier columns; lifetime measures and revenue_cents are appended.
+    expect(csv.split('\n')[1].endsWith(',members,' + lifetimeHead.join(','))).toBe(true);
     expect(csv).toContain('Amy; Ben');
   });
 

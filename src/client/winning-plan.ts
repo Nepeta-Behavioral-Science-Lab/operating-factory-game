@@ -3,8 +3,15 @@ import type { BoardRow } from '../shared/protocol';
 import { machineName, recipeName, floorName, t } from './i18n';
 import { tr, safe } from './ops-common';
 
-/** Use a separate read-only drawing so debriefing never replaces the player's factory. */
+/** A delivery race where nobody reached the target ranks progress but has no winner. */
+export function noMissionWinner(rows: BoardRow[]) {
+  return rows.some(r => r.mission) && rows.every(r => !r.mission || r.mission.finishTick === null);
+}
+
+/** Use a separate read-only drawing so debriefing never replaces the player factory. */
 export function winningPlan(rows: BoardRow[]) {
+  // Older servers may still send a layout for an unscored round or an unfinished race.
+  if (rows.some(r => r.unplayed) || noMissionWinner(rows)) return '';
   const leader = rows.find(r=>r.rank === 1 && r.winnerLayout);
   const layout = leader?.winnerLayout;
   if (!layout || !leader) return '';

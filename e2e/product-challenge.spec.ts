@@ -17,6 +17,7 @@ for (const [lang, size, api] of [['en', 'classroom', 'rooms'], ['zh', 'campaign'
       return (await response).request().postDataJSON();
     };
     if (size === 'campaign') await field('eventSize').selectOption(size);
+    await expect(field('lockEnrollment')).not.toBeChecked();
     await expect(field('challengeEnabled')).toBeChecked();
     await expect(field('challengeQuantity')).toBeVisible();
     await expect(field('capitalBudget')).toBeVisible();
@@ -29,6 +30,7 @@ for (const [lang, size, api] of [['en', 'classroom', 'rooms'], ['zh', 'campaign'
     expect(initial.scenario).toEqual({ capitalBudget: 500, seed: 7 });
     expect(initial).not.toHaveProperty('mission');
 
+    await field('lockEnrollment').check();
     await field('preparation').fill('0');
     await field('duration').fill('15');
     await field('maxTier').selectOption('2');
@@ -43,7 +45,7 @@ for (const [lang, size, api] of [['en', 'classroom', 'rooms'], ['zh', 'campaign'
     await field('seed').fill('');
     const edited = await submit();
     expect(edited).toMatchObject({
-      durationMin: 15, preparationSec: 0, scoring: 'efficiency', challenge: { item: 'copper_wire', quantity: 90, minQuality: 95 },
+      durationMin: 15, preparationSec: 0, lockEnrollment: true, scoring: 'efficiency', challenge: { item: 'copper_wire', quantity: 90, minQuality: 95 },
       startTier: 2, maxTier: 2, expansion: true, creditLimit: 500, defectRate: 0.02,
     });
     expect(edited).not.toHaveProperty('scenario');

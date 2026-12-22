@@ -6,20 +6,25 @@ import {
   tierAllowed, milestoneTier, researchTier, DEFECT_RATE_CHOICES, DEFAULT_DEFECT_RATE, SIX_SIGMA_RATE, SIX_SIGMA_RP, defectRateOf, productionRates, marketQuote, extractorSource,
   type Action, type Dir, type Entity, type ExpansionLayout, type MapDef, type FloorState, type GameState, type LevelDef, type LevelProgress, type MachineDef,
 } from '../engine';
-import { floorAt, machineCost } from '../engine';
+import { bindActionTargets, floorAt, machineCost, newPlacementNonce, sameActionTargets, STALE_TARGET, targetNonces } from '../engine';
 import { copyBlueprint, pasteBlueprint, type Blueprint } from './blueprint';
 import { stationTarget, tr } from './ops-common';
+import { readSnapshot } from '../shared/grid-sync';
+import { approveResults, automaticNotice, formatBrief, formatFields, hostControls, restartReason, setupFormat, showHistory, waitingApproval } from './competition-format';
+import { anotherRound, nextRoundLabel, roundBrief, roundTag, seriesRules, seriesTable } from './competition-series';
 import { mountDebrief } from './competition-debrief';
 import { batchControls, scoreDigits, targetGap } from './competition-controls';
 import { marketPolicyHtml } from './market-controls';
 import { powerHelp } from './staff-controls';
 import { drawHeat, heatControls, isStation, nextStation, type HeatMode } from './heatmap';
+import { applyExercise, exercisePicker, updateExerciseReview } from './competition-presets';
 import { DEFAULT_COMPETITION, advancedChoice, readScenario, scenarioBrief, scenarioFields } from './scenario';
 import { lessonFeedback } from './lesson-feedback';
-import { winningPlan } from './winning-plan';
+import { noMissionWinner, winningPlan } from './winning-plan';
 import { controlsTitle, opsTitle, openOps } from './operations';
 import { beltTile, beltItemPosition, cornerSide, DIAGONAL_IN, DIAGONAL_OUT, BELT_RAIL_HALF_WIDTH, BELT_PAPER_HALF_WIDTH, type BeltBends, type BeltTile, type MachineBeltCurve } from './belt-art';
 import { openCampaignDashboard, standingsFreshness } from './campaign-dashboard';
+import { roundFlow } from '../shared/round-flow';
 import { conditionHeading, factorySnapshot, finalComparison, hostSummary } from './class-report';
 import { FreePlayClock, decodeFreeSave } from './free-play-clock';
 import { FREE_SLOTS, FreeSaveSlots, type FreeSlot } from './free-save-slots';
@@ -32,6 +37,11 @@ import {
   Net, api, ApiError, HOST_KEY, forgetHost, loadHost, loadSeat, qrSvg, saveHost, saveSeat, wsUrl,
   type HostSeat, type NetStatus, type PlayerSeat,
 } from './net';
+import {
+  SyncBaseline, newLedger, recordAck, recordDisconnect, syncNotices, syncPhase, syncStatusText, type EditLedger, type SentEdit,
+} from './sync-client';
+import { readinessChecks, readinessHtml } from './readiness';
+import { presenceText } from './campaign-health';
 import {
   categoryName, errorText, floorName, tierName, tierAbout, getLang, itemName, milestoneDesc, milestoneName, loc, machineName, recipeName, researchDesc, researchName, setLang, statusName, t,
 } from './i18n';
@@ -54,8 +64,14 @@ type Mode =
     room: RoomInfo | null;
     board: BoardMsg | null;
     seq: number;
-    /** Local tick at which each unacknowledged action was applied. */
-    sent: Map<number, number>;
+    /** Local tick at which each unacknowledged action was applied, and whether it was a preparation edit. */
+    sent: Map<number, SentEdit>;
+    /** Server-reported outcomes of this round's edits, for the deadline and reconnect notices. */
+    ledger: EditLedger;
+    /** Unacknowledged placements by sequence number, with their nonces. */
+    placing?: Map<number, string>;
+    /** Commands applied locally but held until the placements they depend on are confirmed. In order. */
+    held?: { action: Action; tick: number; preparing: boolean }[];
     /** A snapshot has been applied on the current connection. */
     factoryReady: boolean;
     lastSync: number;
@@ -70,9 +86,15 @@ type Mode =
     boardError: boolean;
     /** Deliveries observed in an authoritative snapshot of this factory. */
     snapshotDelivered?: number;
+    /** Last authoritative factory for incremental updates on this connection. */
+    baseline: SyncBaseline;
+    /** A sync request has been sent and its snapshot has not arrived. */
+    awaitingSync: boolean;
+    /** When a full snapshot was last requested after a baseline mismatch. */
+    fullSyncAt?: number;
   };
 
-type BoardMsg = Pick<Extract<ServerMsg, { t: 'board' }>, 'rows' | 'you' | 'total' | 'final'> & { asOf?: number };
+type BoardMsg = Pick<Extract<ServerMsg, { t: 'board' }>, 'rows' | 'you' | 'total' | 'final' | 'round' | 'attempt' | 'provisional'> & { asOf?: number; stale?: boolean };
 type Competition = Extract<Mode, { kind: 'compete' }>;
 
 /** Server clock minus local clock, in milliseconds. */
@@ -230,22 +252,65 @@ function act(a: Action): boolean {
   }
   const tick = game.tick;
   const preparing = isPreparing();
+  if (mode.kind === 'compete' && mode.room?.automatedProduction && !preparing) {
+    toast(automaticNotice());
+    return false;
+  }
   if (!preparing && wasPreparing && (a.type === 'sell' || a.type === 'remove')) {
     toast(t('prepEnded'));
     return false;
   }
+  // Capture the original machine(s) before a predicted removal changes the board.
+  // A new placement carries a nonce so later commands can name this exact station.
+  if (mode.kind === 'compete') a = bindActionTargets(game, a.type === 'place' ? { ...a, nonce: newPlacementNonce() } : a);
   const r = preparing ? applyPreparationAction(game, data, a) : applyAction(game, data, a);
   if (!r.ok) {
     const remaining = r.error === 'Capital budget exceeded.' ? ' ' + t('capitalRemaining') + ' ' + money(capitalLeft()) : '';
     toast(errorText(r.error) + remaining);
   } else if (mode.kind === 'compete') {
     // The server checks every action; the browser shows the result straight away.
-    const seq = ++mode.seq;
-    mode.sent.set(seq, tick);
-    if (!mode.net.send({ t: 'act', seq, tick, action: a, ...(preparing && { preparing }) })) requestSync();
+    // A command on a station whose placement is unconfirmed waits for that placement.
+    const placing = new Set(mode.placing?.values());
+    if (mode.held?.length || targetNonces(a).some(n => placing.has(n))) (mode.held ??= []).push({ action: a, tick, preparing });
+    else transmitAction(mode, a, tick, preparing);
   }
   renderPanels(true);
   return r.ok;
+}
+
+function transmitAction(c: Competition, action: Action, tick: number, preparing: boolean) {
+  const seq = ++c.seq;
+  c.sent.set(seq, { tick, preparing });
+  c.net.latency.begin(seq, performance.now());
+  if (action.type === 'place' && typeof action.nonce === 'string') (c.placing ??= new Map()).set(seq, action.nonce);
+  if (!c.net.send({ t: 'act', seq, tick, action, ...roundTag(c.room), ...(preparing && { preparing }) })) {
+    c.sent.delete(seq);
+    // Never sent, so certainly not applied. The queued commands behind it are discarded too.
+    recordDisconnect(c.ledger, 0, 1);
+    dropHeld(c);
+    requestSync();
+  }
+}
+
+/** Send held commands in order once nothing they depend on is still unconfirmed. */
+function releaseHeld(c: Competition) {
+  while (c.held?.length) {
+    const placing = new Set(c.placing?.values());
+    const next = c.held[0];
+    if (targetNonces(next.action).some(n => placing.has(n))) return;
+    c.held.shift();
+    transmitAction(c, next.action, next.tick, next.preparing);
+  }
+}
+
+/** Commands on a rejected placement must never reach another client's station.
+ * Without a nonce (a dropped connection) every held command is discarded. */
+function dropHeld(c: Competition, nonce?: string) {
+  if (nonce === undefined) c.placing?.clear();
+  if (!c.held) return;
+  const before = c.held.length;
+  c.held = nonce === undefined ? [] : c.held.filter(h => !targetNonces(h.action).includes(nonce));
+  recordDisconnect(c.ledger, 0, before - c.held.length);
 }
 
 const money = (n: number) => `${Math.round(n) < 0 ? '-' : ''}$${Math.abs(Math.round(n)).toLocaleString('en-US')}`;
@@ -689,11 +754,11 @@ function renderPanels(force = false) {
       ? `<button class="kpi-state status-${status}" data-station-status="${status}" title="${tr('Find next matching station','尋找下一台符合狀態的機台')}">${content}</button>`
       : `<span class="kpi-state status-${status}">${content}</span>`;
   }).join('');
-  const signed = (v: number) => `<span class="${v < 0 ? 'neg' : v > 0 ? 'pos' : ''}">${money(v)}</span>`;
+  const signed = (v: number) => `<span class="${v < 0 ? 'neg' : v > 0 ? 'pos' : ''}">${moneyExact(v)}</span>`;
   const money_: [string, string][] = [
-    [t('revenue'), money(k.revenue)],
-    [t('materialCost'), money(game.stats.materialCost)],
-    ...(game.stats.purchaseCost > 0 ? [[t('purchaseCost'), money(game.stats.purchaseCost)] as [string, string]] : []),
+    [t('revenue'), moneyExact(k.revenue)],
+    [t('materialCost'), moneyExact(game.stats.materialCost)],
+    ...(game.stats.purchaseCost > 0 ? [[t('purchaseCost'), moneyExact(game.stats.purchaseCost)] as [string, string]] : []),
     [t('operatingProfit'), signed(k.operatingProfit)],
     [t('profit'), signed(k.profit)],
     ...(creditLimitOf(game) > 0
@@ -709,11 +774,18 @@ function renderPanels(force = false) {
     money_.push([t('marketExcessSales'), `<span class="market-receipts">${discounts.join('<br>')}</span>`]);
   }
   const flow: [string, string][] = [
-    [t('throughput'), `${k.throughputPerMin.toFixed(1)} ${t('perMin')}`],
-    [game.rules.advanced ? tr('On site now / mean','廠內存貨 目前／平均') : t('wip'), `${k.wip} / ${k.wipAvg.toFixed(2)}`],
+    [mode.kind === 'compete' ? tr('All good sales · 60 s', '全部良品銷售 · 近 60 秒') : t('throughput'), `${k.throughputPerMin.toFixed(1)} ${t('perMin')}`],
+    [game.rules.advanced ? tr('On site now / mean of last 60 s','廠內存貨 目前／近 60 秒平均') : t('wip'), `${k.wip} / ${k.wipAvg.toFixed(2)}`],
     ...(game.rules.advanced ? [[tr('In process / finished','在製品／成品'), `${k.wip-(game.market?.stock.length ?? 0)} / ${game.market?.stock.length ?? 0}`] as [string,string]] : []),
-    [t('lead'), k.throughputPerMin ? `${k.avgLeadSec.toFixed(2)} s` : '—'],
+    [mode.kind === 'compete' ? tr('All sales lead time · 60 s', '全部良品前置時間 · 近 60 秒') : t('lead'), k.throughputPerMin ? `${k.avgLeadSec.toFixed(2)} s` : '—'],
   ];
+  if (mode.kind === 'compete' && mode.room && assistance() !== 'exam') {
+    const round = roundFlow(game, mode.room);
+    flow.push(
+      [tr('Round · eligible sales','全場計分良品銷售'), round.throughputPerMin == null ? '—' : round.throughputPerMin.toFixed(2) + t('perMin')],
+      [tr('Round · eligible lead time','全場計分良品前置時間'), round.leadSec == null ? '—' : round.leadSec.toFixed(2) + ' s'],
+    );
+  }
   if (guided) {
     const station = Object.values(game.entities).find(e => e.id === displayedBottleneckId);
     flow.push([t('bottleneck'), station ? `<span class="kpi-warn">${esc(machineName(station.type))} · ${Math.round(station.util * 100)}%</span>` : t('noBottleneck')]);
@@ -736,7 +808,7 @@ function renderPanels(force = false) {
   if (!pointerDownInPanel || force) setHtml(kpiEl, `<header class="kpi-overview">
     <div class="kpi-heading"><h2 id="factory-heading">${t('kpis')}</h2>
       <div class="kpi-clock"><span>${t('elapsed')}</span> <b>${clock(k.minutes * 60)}</b></div></div>
-    <div class="kpi-tiles">${tile(t('cash'), money(k.cash), k.cash < 0 ? 'neg' : '')}${
+    <div class="kpi-tiles">${tile(t('cash'), moneyExact(k.cash), k.cash < 0 ? 'neg' : '')}${
     mode.kind !== 'level' ? tile(t('rp'), Math.floor(k.rp).toString()) : tile(t('throughput'), `${k.throughputPerMin.toFixed(1)}<small>${t('perMin')}</small>`)}</div></header>`
     + (statuses ? `<section class="kpi-group kpi-states"><h3>${t('factoryStatus')}</h3><div>${statuses}</div></section>` : '')
     + (guided && statuses ? heatControls(heatMode) : '')
@@ -1632,7 +1704,8 @@ let prodKey = '';
 
 const qtyText = (n: number) => (Math.round(n * 100) / 100).toLocaleString('en-US');
 /** Dollars with cents when the amount is not whole, such as $2.67 for 1.33 units at $2. */
-const moneyExact = (n: number) => (Math.abs(n - Math.round(n)) < 0.005 ? money(n) : '$' + n.toFixed(2));
+const moneyExact = (n: number) => (Math.abs(n - Math.round(n)) < 0.005 ? money(n)
+  : (n < 0 ? '-' : '') + '$' + Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
 const secText = (n: number) => `${qtyText(n)} ${t('sec')}`;
 
 /** The research an item still needs before it can be made, if any. */
@@ -3502,15 +3575,15 @@ function showFreeSummary() {
   const k = kpis(game, data);
   const rows: [string, string][] = [
     [t('elapsed'), clock(k.minutes * 60)],
-    [t('cash'), money(k.cash)],
-    [t('revenue'), money(k.revenue)],
-    [t('profit'), money(k.profit)],
+    [t('cash'), moneyExact(k.cash)],
+    [t('revenue'), moneyExact(k.revenue)],
+    [t('profit'), moneyExact(k.profit)],
     [t('throughput'), `${k.throughputPerMin.toFixed(1)} ${t('perMin')}`],
     [t('lead'), k.throughputPerMin ? `${k.avgLeadSec.toFixed(2)} s` : '—'],
   ];
   if (game.stats.made > 0 && (game.rules.defectRate ?? 0) > 0) {
     rows.push([t('firstPassYield'), `${(100 * (1 - game.stats.defectsMade / game.stats.made)).toFixed(1)}%`]);
-    rows.push([t('returnedByCustomers'), `${game.stats.defectsShipped} · ${money(-game.stats.returnsCost)}`]);
+    rows.push([t('returnedByCustomers'), `${game.stats.defectsShipped} · ${moneyExact(-game.stats.returnsCost)}`]);
     rows.push([t('removedByInspection'), String(game.stats.defectsCaught)]);
   }
   openOverlay(`<header class="modal-head"><div><p class="muted">${t('freePlay')} · ${slotName(slots.active)} · ${esc(mapNameOf(game.mapId))}</p><h1>${t('gameEnded')}</h1></div></header>
@@ -3803,13 +3876,18 @@ overlayEl.addEventListener('input', (ev) => {
   if (form?.dataset.form === 'join' && target.name === 'code') void previewRoom(form);
   if (form?.dataset.form !== 'host') return;
   if (target.name === 'assistance') updateAssistanceInfo(form);
-  if (['scoring', 'manufacturedOnly', 'challengeEnabled'].includes(target.name)) {
+  if (target.name === 'exercise') applyExercise(form, target.value);
+  else if (!['title', 'teamSize', 'teamCount', 'eventSize', 'capacity', 'lobbyPick', 'lockEnrollment', 'competitionFormat', 'automatedProduction', 'assistance', 'rounds'].includes(target.name)) {
+    (form.elements.namedItem('exercise') as HTMLSelectElement).value = '';
+  }
+  if (['exercise', 'scoring', 'manufacturedOnly', 'challengeEnabled'].includes(target.name)) {
     updateScoringFields(form);
     updateTierFields(form);
   }
   if (target.name === 'startTier' || target.name === 'maxTier') updateTierFields(form);
   updateTeamFields(form);
   updateLayoutFields(form);
+  updateExerciseReview(form);
 });
 
 overlayEl.addEventListener('change', (ev) => {
@@ -3935,16 +4013,34 @@ overlayEl.addEventListener('click', (ev) => {
     case 'host-replace':
       if (hostView?.room?.status === 'cancelled') showHostSetup(hostView.room);
       return;
+    case 'host-history':
+      if (hostView) void showHistory(hostView.seat);
+      return;
+    case 'host-release':
+      // An unplayed round cannot be approved. The server refuses too.
+      if (hostView?.room?.resultsHeld && !hostView.board?.rows.some(row => row.unplayed) && approveResults()) hostView.net.send({ t: 'releaseResults', ...roundTag(hostView.room) });
+      return;
+    case 'host-restart': {
+      const reason = restartReason();
+      if (reason !== undefined) hostView?.net.send({ t: 'restartRound', reason, ...roundTag(hostView.room) });
+      return;
+    }
+    case 'host-next':
+      if (hostView?.room && anotherRound(hostView.room)) {
+        hostView.net.send({ t: 'next', ...roundTag(hostView.room), round: hostView.room.round ?? 1 });
+      }
+      return;
     case 'host-pause':
     case 'host-resume':
       endArmed = 0;
-      hostView?.net.send({ t: b.dataset.menu === 'host-pause' ? 'pause' : 'resume' });
+      hostView?.net.send({ t: b.dataset.menu === 'host-pause' ? 'pause' : 'resume', ...roundTag(hostView.room) });
       return;
     case 'host-end':
-      if (Date.now() - endArmed < 3000) hostView?.net.send({ t: 'end' });
+      if (Date.now() - endArmed < 3000) hostView?.net.send({ t: 'end', ...roundTag(hostView.room) });
       else {
         endArmed = Date.now();
-        setHostNote(t('confirmEnd'));
+        const room = hostView?.room;
+        setHostNote(t(room && Date.now() + serverOffset < room.startedAt ? 'confirmEndUnplayed' : 'confirmEnd'));
       }
       return;
   }
@@ -4034,10 +4130,19 @@ function roomTimeLeft(r: RoomInfo, offset = serverOffset): number {
   return Math.max(0, r.durationSec - ((r.pausedAt ?? Date.now() + offset) - r.startedAt) / 1000);
 }
 
-function requestSync() {
+function requestSync(full = false) {
   if (mode.kind !== 'compete') return;
   const competition = mode;
   const now = Date.now();
+  // A broken baseline cannot wait for the throttle: no further delta can apply to it.
+  if (full) {
+    competition.baseline.clear();
+    if (competition.net.send({ t: 'sync', full: true })) {
+      competition.lastSync = competition.fullSyncAt = now;
+      competition.awaitingSync = true;
+    }
+    return;
+  }
   // A second server correction during a drag needs a trailing snapshot too.
   const wait = competition.lastSync + 1500 - now;
   if (wait > 0) {
@@ -4049,28 +4154,92 @@ function requestSync() {
   }
   clearTimeout(competition.syncTimer);
   competition.syncTimer = undefined;
-  if (competition.net.send({ t: 'sync' })) competition.lastSync = now;
+  if (competition.net.send({ t: 'sync' })) {
+    competition.lastSync = now;
+    competition.awaitingSync = true;
+  }
+}
+
+/** A new seed can reuse every factory and machine ID. Drop pending controls
+ * and wait for the first authoritative snapshot before accepting input. */
+function resetCompetitionRound(c: Competition) {
+  clearTimeout(c.syncTimer);
+  clearTimeout(c.boardPoll);
+  c.syncTimer = undefined;
+  c.lastSync = c.boardPoll = 0;
+  c.board = null;
+  c.boardAsOf = c.boardReceivedAt = c.snapshotDelivered = undefined;
+  c.factoryReady = c.shownEnd = c.boardError = false;
+  c.sent.clear(); // Keep sequence numbers increasing across rounds.
+  dropHeld(c);
+  c.ledger = newLedger();
+  c.baseline.clear();
+  c.awaitingSync = false;
+  c.fullSyncAt = undefined;
+  wasPreparing = dragging = false;
+  gesture = edgePointer = dragStart = lastDrag = touchAim = null;
+  dragPlaced.clear();
+  sellConfirm = selectedZone = null;
+  $<HTMLDialogElement>('#ops').close();
+  if (researchOpen) setResearchOpen(false);
+  if (prodOpen) setProdOpen(false);
+  if (overlayEl.querySelector('[data-round-result]')) closeOverlay();
+  game = createGame(STARTER_MAP, 1);
+  resetView();
 }
 
 function onCompeteMessage(m: ServerMsg) {
   if (mode.kind !== 'compete') return;
   // A campaign board can be replayed on reconnect. Its timestamp describes the ranking.
-  if (m.t === 'room' || m.t === 'snapshot') serverOffset = m.serverTime - Date.now();
+  if (m.t === 'room' || m.t === 'snapshot' || m.t === 'delta') serverOffset = m.serverTime - Date.now();
   switch (m.t) {
     case 'room': {
       if (m.room.status === 'cancelled') return showCompetitionCancelled();
+      if ((m.room.round ?? 1) < (mode.room?.round ?? 1)) break;
       const before = mode.room?.status;
+      if (mode.room?.round === m.room.round && (m.room.attempt ?? 0) < (mode.room?.attempt ?? 0)) break;
+      if (mode.room && (mode.room.round !== m.room.round || mode.room.attempt !== m.room.attempt)) {
+        mode.room = m.room;
+        resetCompetitionRound(mode);
+      }
       mode.room = mode.seat.campaignCode && mode.board?.final ? { ...m.room, status: 'ended' } : m.room;
       scheduleCampaignBoardFallback(mode, before !== mode.room.status);
       if (before !== mode.room.status) applyStaticText();
       if (mode.seat.campaignCode && mode.board?.final) showCompeteResults();
       break;
     }
+    case 'delta':
     case 'snapshot': {
-      const s = deserialize(m.state);
+      const state = mode.baseline.receive(m);
+      if (state === null) {
+        // Missing or diverging baseline: reconcile from a full snapshot. Deltas
+        // already in flight are dropped until the requested snapshot arrives.
+        if (!(Date.now() - (mode.fullSyncAt ?? 0) < 3000)) requestSync(true);
+        break;
+      }
+      mode.fullSyncAt = undefined;
+      mode.awaitingSync = false;
+      let s: GameState;
+      try { s = readSnapshot(state); }
+      catch {
+        mode.factoryReady = false;
+        if (m.t === 'delta') requestSync(true);
+        break;
+      }
       rebuildOccupancy(s, data);
       const resized = s.width !== game.width || s.height !== game.height;
       const tierChanged = (s.rules.startTier ?? 1) !== (game.rules.startTier ?? 1);
+      // A replacement can occupy exactly the same cells, even with the same model.
+      // Retire the old controls before a pending click can affect its successor.
+      const was = selected && getEntity(game, selected.x, selected.y), now = selected && getEntity(s, selected.x, selected.y);
+      const changed = selected && (was?.id !== now?.id || (was?.nonce ?? null) !== (now?.nonce ?? null));
+      const saleChanged = sellPending && !sameActionTargets(s, bindActionTargets(game, { type: 'sell', ...sellPending }));
+      if (changed) {
+        inspectMachine(undefined);
+        sellConfirm = null;
+      }
+      if (saleChanged) sellPending = null;
+      if (changed || saleChanged) toast(errorText(STALE_TARGET));
       game = s;
       if (mode.seat.campaignCode && mode.room?.mission) {
         mode.snapshotDelivered = missionDelivered(s.stats, mode.room.mission);
@@ -4078,26 +4247,37 @@ function onCompeteMessage(m: ServerMsg) {
       mode.factoryReady = true;
       // A snapshot can cross an optimistic placement still in flight. The
       // server sends acks in order, so reconcile once the queued actions land.
-      if (mode.sent.size && mode.room?.status === 'running') requestSync();
-      mode.sent.clear();
+      if ((mode.sent.size || mode.held?.length) && mode.room?.status === 'running') requestSync();
+      // Keep in-flight actions pending until their individual acknowledgements arrive.
       if (tierChanged) viewFloor = s.rules.startTier ?? 1;
       if (resized || tierChanged) resize();
-      if (selected && !getEntity(game, selected.x, selected.y)) selected = null;
       researchKey = '';
       renderPalette();
       break;
     }
     case 'ack': {
-      const tick = mode.sent.get(m.seq);
+      mode.net.latency.end(m.seq, performance.now());
+      const edit = mode.sent.get(m.seq);
+      const tick = edit?.tick;
       mode.sent.delete(m.seq);
+      // Before releasing or dropping queued commands, which may add to the discarded count.
+      // Unmatched corrections still trigger a refresh but do not belong to this round’s counts.
+      if (edit) recordAck(mode.ledger, edit, m);
+      const nonce = mode.placing?.get(m.seq);
+      if (nonce !== undefined) {
+        mode.placing!.delete(m.seq);
+        // Discard commands aimed at a rejected prediction; release the rest in order.
+        if (!m.ok || (m.nonce !== undefined && m.nonce !== nonce)) dropHeld(mode, nonce);
+        releaseHeld(mode);
+      }
       if (!m.ok) {
         if (m.error) toast(errorText(m.error));
-        requestSync();
+        if (m.error !== STALE_TARGET) requestSync();
       } else if (tick !== undefined && tick !== m.tick) requestSync();
       break;
     }
     case 'board':
-      if (m.campaignCode !== mode.seat.campaignCode) break;
+      if ((m.attempt ?? 0) !== (mode.room?.attempt ?? 0) || m.campaignCode !== mode.seat.campaignCode || (m.round ?? 1) !== (mode.room?.round ?? 1)) break;
       if (m.campaignCode) {
         if (mode.board?.final || (!m.final && mode.boardAsOf !== undefined && m.serverTime <= mode.boardAsOf)) break;
         mode.boardAsOf = m.serverTime;
@@ -4123,12 +4303,24 @@ function startCompete(seat: PlayerSeat) {
   }
   leaveCompete();
   save();
-  const url = wsUrl(`/api/rooms/${seat.code}/ws?id=${encodeURIComponent(seat.playerId)}&token=${encodeURIComponent(seat.token)}`);
-  mode = { kind: 'compete', seat, net: null as unknown as Net, room: null, board: null, seq: 0, sent: new Map(), factoryReady: false, lastSync: 0, shownEnd: false, boardPoll: 0, boardFetching: false, boardError: false };
+  // delta=2 requests incremental updates on compact factory grids; older servers ignore it and send full snapshots.
+  const url = wsUrl(`/api/rooms/${seat.code}/ws?id=${encodeURIComponent(seat.playerId)}&token=${encodeURIComponent(seat.token)}&delta=2`);
+  mode = { kind: 'compete', seat, net: null as unknown as Net, room: null, board: null, seq: 0, sent: new Map(), ledger: newLedger(), factoryReady: false, lastSync: 0, shownEnd: false, boardPoll: 0, boardFetching: false, boardError: false,
+    baseline: new SyncBaseline(), awaitingSync: false };
   const competition = mode;
   competition.net = new Net(url, onCompeteMessage, (status) => {
     if (mode !== competition) return;
-    if (status !== 'open') competition.factoryReady = false;
+    if (status !== 'open') {
+      // Each connection starts from the full snapshot the server sends on connect.
+      // Edits without a reply are uncertain: only that snapshot shows whether they were saved.
+      competition.factoryReady = false;
+      recordDisconnect(competition.ledger, competition.sent.size, 0);
+      dropHeld(competition);
+      competition.sent.clear();
+      competition.baseline.clear();
+      competition.awaitingSync = false;
+      competition.fullSyncAt = undefined;
+    }
     scheduleCampaignBoardFallback(competition);
     renderPanels(true);
   });
@@ -4151,7 +4343,7 @@ function receiveCampaignBoard(competition: Competition, board: BoardMsg) {
 }
 
 function campaignBoardFallbackDelay(competition: Competition) {
-  if (!competition.seat.campaignCode || competition.board?.final) return 0;
+  if (!competition.seat.campaignCode || competition.board?.final || (competition.room?.resultsHeld && competition.net.status === 'open')) return 0;
   if (competition.net.status === 'failed') return 30000;
   if (competition.net.status !== 'open' || !competition.room) return 0;
   if (!competition.room.campaignBoardPush) return 4500; // Older room servers use the HTTP board.
@@ -4189,7 +4381,8 @@ async function fetchCampaignBoardFallback(competition: Competition) {
       competition.room ??= info;
     }
     // The socket may have recovered and supplied newer standings during either request.
-    if (mode !== competition || !campaignBoardFallbackDelay(competition)) return;
+    if (mode !== competition || !campaignBoardFallbackDelay(competition) ||
+        (board.round ?? 1) !== (competition.room?.round ?? 1) || (board.attempt ?? 0) !== (competition.room?.attempt ?? 0)) return;
     if (competition.room?.campaignBoardPush && !board.final) {
       if (competition.room.status !== 'running' || competition.boardAsOf !== undefined) return;
       competition.boardAsOf = board.asOf ?? 0;
@@ -4247,7 +4440,7 @@ function scoringRule(mode = 'worth', target = false, budget?: number): string {
   return parts.join(' ');
 }
 
-function competitionBrief(room: Pick<RoomInfo, 'mission' | 'scoring' | 'challenge' | 'scenario' | 'durationSec' | 'preparationSec' | 'startTier' | 'maxTier'>): string {
+function competitionBrief(room: Pick<RoomInfo, 'mission' | 'scoring' | 'challenge' | 'scenario' | 'durationSec' | 'preparationSec' | 'lockEnrollment' | 'competitionFormat' | 'automatedProduction' | 'attempt' | 'roundAttempt' | 'rounds' | 'round' | 'startTier' | 'maxTier'>): string {
   const scoring = room.mission
     ? t('deliveryBrief').replace('{n}', String(room.mission.quantity))
       .replace('{item}', itemName(room.mission.item)).replace('{min}', String(room.durationSec / 60))
@@ -4259,7 +4452,8 @@ function competitionBrief(room: Pick<RoomInfo, 'mission' | 'scoring' | 'challeng
   const timing = room.preparationSec
     ? tr(`Preparation ${room.preparationSec / 60} min, then ${room.durationSec / 60} min of production. `,
         `準備 ${room.preparationSec / 60} 分鐘，接著生產 ${room.durationSec / 60} 分鐘。`) : '';
-  return `${timing}${target}${scoring} ${tierRangeText(room.startTier, room.maxTier)}${scenarioBrief(room.scenario)}`;
+  const enrollment = room.lockEnrollment ? t('enrollmentNotice') + ' ' : '';
+  return `${formatBrief(room)}${roundBrief(room)}${timing}${enrollment}${target}${scoring} ${tierRangeText(room.startTier, room.maxTier)}${scenarioBrief(room.scenario)}`;
 }
 
 function finishTime(row: BoardRow, ended: boolean): string {
@@ -4274,7 +4468,7 @@ function delivered(row: BoardRow, mission: DeliveryMission): string {
 }
 
 function scoreText(row: BoardRow, mode: RoomInfo['scoring'], digits: number): string {
-  if (mode === 'profit') return money(row.profit);
+  if (mode === 'profit') return moneyExact(row.profit);
   if (row.score == null) return row.score === null ? t('scorePending') : '—';
   if (mode === 'operating' || mode === 'investment') return moneyExact(row.score);
   return (digits ? row.score.toFixed(digits) : String(row.score))
@@ -4296,7 +4490,7 @@ function boardTable(rows: BoardRow[], youId: string | undefined, full: boolean, 
   const mission = room?.mission;
   const custom = !mission && room?.scoring && room.scoring !== 'worth';
   const columns = mission ? [t('deliveryProgress'), t('finishTime')]
-    : full ? [t('netWorth'), t('revenue'), t('throughput')+t('perMin'), room?.scenario?.advanced ? tr('On site','廠內存貨') : 'WIP', t('lead')] : [t('netWorth')];
+    : full ? [t('netWorth'), t('revenue'), tr('All/min · 60 s','全部良品／分 · 近 60 秒'), room?.scenario?.advanced ? tr('On site','廠內存貨') : 'WIP', tr('Lead · 60 s','前置時間 · 近 60 秒')] : [t('netWorth')];
   if (custom) {
     if (!full) columns.pop();
     if (full && room.challenge) columns.unshift(t('challengeProgress'));
@@ -4308,13 +4502,15 @@ function boardTable(rows: BoardRow[], youId: string | undefined, full: boolean, 
     const cells = mission
       ? `<td>${delivered(r, mission)}</td><td>${finishTime(r, room.status === 'ended')}</td>`
       : custom && !full ? `<td>${scoreText(r, room.scoring, digits)}</td>`
-      : `${custom ? `<td>${scoreText(r, room.scoring, digits)}</td>` : ''}${room?.challenge ? `<td>${targetProgress(r, room.challenge)}</td>` : ''}<td>${money(r.netWorth)}${full ? worthDetails(r) : ''}</td>${full
-        ? `<td>${money(r.revenue)}</td><td>${r.throughputPerMin.toFixed(1)}</td><td>${r.wip}</td><td>${r.throughputPerMin ? `${r.leadSec.toFixed(1)} s` : '—'}</td>` : ''}`;
-    return `<tr class="${r.id === youId ? 'you' : ''}"><td>${r.rank || '—'}</td><td>${rowName(r, full)}</td>${cells}${full ? `<td>${factorySnapshot(r, !!mission, money)}</td>` : ''}</tr>`;
+      : `${custom ? `<td>${scoreText(r, room.scoring, digits)}</td>` : ''}${room?.challenge ? `<td>${targetProgress(r, room.challenge)}${targetGap(r, room.challenge, room.status === 'ended')}</td>` : ''}<td>${moneyExact(r.netWorth)}${full ? worthDetails(r) : ''}</td>${full
+        ? `<td>${moneyExact(r.revenue)}</td><td>${r.throughputPerMin.toFixed(1)}</td><td>${r.wip}</td><td>${r.throughputPerMin ? `${r.leadSec.toFixed(1)} s` : '—'}</td>` : ''}`;
+    return `<tr class="${r.id === youId ? 'you' : ''}"><td>${r.rank || '—'}</td><td>${rowName(r, full)}</td>${cells}${full ? `<td>${factorySnapshot(r, !!mission, moneyExact)}</td>` : ''}</tr>`;
   }).join('');
   const precision = custom && (!digits || digits > (room.scoring === 'balanced' ? 6 : 3))
     ? `<p class="muted small">${t('preciseRank')}</p>` : '';
-  const table = precision + `<table class="board${full ? ' full' : ''}"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+  const notice = rows.some(r => r.unplayed) ? `<p class="warn">${t('roundUnplayed')}</p>`
+    : room?.status === 'ended' && noMissionWinner(rows) ? `<p class="muted small">${t('missionNoFinisher')}</p>` : '';
+  const table = notice + precision + `<table class="board${full ? ' full' : ''}"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
   return full ? `${hostSummary(rows)}<div class="factory-table">${table}</div>${room?.status === 'ended' ? winningPlan(rows) : ''}` : table;
 }
 
@@ -4332,11 +4528,12 @@ function ownScore(row: BoardRow | undefined, room: RoomInfo | null, snapshotDeli
       ${room.challenge ? `<div class="row"><span>${esc(itemName(room.challenge.item))}</span><strong>${targetProgress(row, room.challenge)}</strong></div>${targetGap(row, room.challenge, room.status === 'ended')}`
         : count === undefined ? '' : `<div class="row"><span>${t('manufacturedSales')}</span><strong>${count}</strong></div>`}`;
   }
-  return `<div class="row"><span title="${t('netWorthHint')}">${t('netWorth')}</span><strong>${money(row.netWorth)}</strong></div>${worthDetails(row)}`;
+  return `<div class="row"><span title="${t('netWorthHint')}">${t('netWorth')}</span><strong>${moneyExact(row.netWorth)}</strong></div>${worthDetails(row)}`;
 }
 
 function campaignBoardFreshness(competition: Competition): string {
   if (!competition.seat.campaignCode || competition.room?.status !== 'running' || competition.board?.final) return '';
+  if (competition.board?.stale) return `<span class="board-freshness is-waiting">${t('standingsStale')}</span>`;
   const asOf = competition.board?.asOf;
   const now = Date.now();
   const age = asOf !== undefined ? now + serverOffset - asOf : now - (competition.boardReceivedAt ?? now);
@@ -4351,7 +4548,18 @@ function renderCompetePanel() {
   const campaign = mode.seat.campaignCode;
   const net: NetStatus = mode.net.status;
   const conn = net === 'open' || net === 'connecting' && !r ? '' : `<p class="warn">${t(net === 'failed' ? 'connFailed' : 'reconnecting')}</p>`;
-  const state = !r ? '…' : r.status === 'lobby' ? t('compWaiting') : r.status === 'ended' ? t(campaign && !b?.final ? 'finalisingBoard' : 'compEnded')
+  const held = mode.held?.length ?? 0;
+  const pending = mode.sent.size + held;
+  const syncText = r?.status === 'running'
+    ? syncStatusText(t, syncPhase(mode.net.isOpen, mode.factoryReady, pending, mode.awaitingSync), pending, mode.net.latency.ms, held) : '';
+  const notes = r && (r.status === 'running' || r.status === 'ended') ? syncNotices(t, {
+    open: mode.net.isOpen,
+    prepPending: [...mode.sent.values()].filter(e => e.preparing).length + (mode.held?.filter(h => h.preparing).length ?? 0),
+    ledger: mode.ledger,
+    toProduction: r.status === 'running' && r.preparationSec ? r.startedAt - (r.pausedAt ?? Date.now() + serverOffset) : undefined,
+    timeUp: r.status === 'ended' || roomTimeLeft(r) <= 0,
+  }) : [];
+  const state = !r ? '…' : r.status === 'lobby' ? t('compWaiting') : r.status === 'ended' ? t(campaign && !b?.final && !r.resultsHeld ? 'finalisingBoard' : 'compEnded')
     : r.pausedAt !== undefined ? t('compPaused') : !mode.factoryReady ? t('waitingForFactory') : '';
   const you = b?.you;
   const freshness = campaignBoardFreshness(mode);
@@ -4359,6 +4567,10 @@ function renderCompetePanel() {
     <div class="level-head"><span class="badge">🏁</span><div><strong>${esc(r?.title ?? t('competition'))}</strong>
       <div class="muted">${t(campaign ? 'campaignCode' : 'roomCode')} ${esc(campaign ?? mode.seat.code)}${campaign ? '' : ` · ${t('players')} ${r?.playerCount ?? '…'}`}${r && r.teamSize > 1 ? ` · ${t('teamsOf').replace('{n}', String(r.teamSize))}` : ''}</div></div></div>
     ${conn}
+    ${r?.resultsHeld ? `<p class="warn" role="status">${waitingApproval()}</p>` : ''}
+    ${r?.hostOnline === false ? `<p class="warn">${tr('Instructor disconnected. The server clock continues unless paused.', '教師已離線。除非暫停，伺服器仍會計時。')}</p>` : ''}
+    ${syncText ? `<p class="muted small" data-sync-status>${esc(syncText)}</p>` : ''}
+    ${notes.length ? `<ul class="sync-notes" data-sync-notes role="status">${notes.map(n => `<li class="is-${n.level}" data-note="${n.key}">${esc(n.text)}</li>`).join('')}</ul>` : ''}
     ${r ? `<p class="muted small" data-assistance="${assistance()}">${t('assistance')} · ${t('assistance_' + assistance())}</p>` : ''}
     ${state ? `<p class="brief">${state}</p>` : ''}
     ${isPreparing() ? `<p class="prep-note">${t('prepPlan')}</p>` : ''}
@@ -4395,12 +4607,14 @@ function showCompeteResults() {
   const b = mode.board;
   const you = b?.you;
   openOverlay(`
-    <header class="modal-head"><div><p class="muted">${t('competition')} · ${esc(mode.seat.campaignCode ?? mode.seat.code)}</p><h1>${t('finalResults')}</h1></div></header>
+    <header class="modal-head" data-round-result><div><p class="muted">${t('competition')} · ${esc(mode.seat.campaignCode ?? mode.seat.code)}</p><h1>${t('finalResults')}</h1></div></header>
     ${mode.room ? `<p>${esc(competitionBrief(mode.room))}</p>` : ''}
-    ${you ? `<p class="big-rank">${t('yourRank')}: <strong>${you.rank || '—'}</strong> / ${b!.total}</p><div class="goal">${ownScore(you, mode.room)}</div>` : ''}
+    ${mode.room && anotherRound(mode.room) ? `<p role="status">${tr('Stay connected. The instructor starts the next round.', '請保持連線，教師將開始下一回合。')}</p>` : ''}
+    ${b ? seriesTable(b.rows, you) : ''}
+    ${you ? `<p class="big-rank">${you.series ? tr('Your round rank','本回合名次') : t('yourRank')}: <strong>${you.rank || '—'}</strong> / ${b!.total}</p><div class="goal">${ownScore(you, mode.room)}</div>` : ''}
     ${mode.room?.mission ? `<p class="muted small">${t('deliveryRanking')}</p>` : ''}
     <div data-debrief></div>
-    ${you && b && b.final !== false && mode.room?.status === 'ended' ? finalComparison(b.rows, you, money) : ''}
+    ${you && b && b.final !== false && mode.room?.status === 'ended' ? finalComparison(b.rows, you, moneyExact) : ''}
     ${b ? boardTable(b.rows, b.you?.id, false, mode.room) + winningPlan(b.rows) : ''}
     <button data-menu="analysis">${opsTitle()}</button>
     <div class="actions"><button data-menu="menu" class="primary">${t('backToMenu')}</button></div>`, true);
@@ -4485,6 +4699,7 @@ function showHostSetup(previous?: RoomInfo) {
           <option value="exam">${t('assistance_exam')}</option>
         </select></label>
         <p class="muted small" id="assistance-info"></p>
+        ${exercisePicker(!!previous)}
         <label class="inline-label">${t('scoringMode')} <select name="scoring">${SCORING_MODES.map(key => `<option value="${key}">${t(key === 'worth' ? 'netWorth' : 'score_' + key)}</option>`).join('')}<option value="delivery">${t('deliveryMission')}</option></select></label>
         <fieldset class="mission-fields" data-mission-fields disabled hidden>
           <label class="inline-label"><input name="manufacturedOnly" type="checkbox"> ${t('manufacturedOnly')}</label>
@@ -4500,9 +4715,15 @@ function showHostSetup(previous?: RoomInfo) {
           <label class="inline-label">${t('challengeQuality')} <input name="challengeQuality" type="number" min="0" max="100" step="1" value="90" required></label>
         </fieldset>
         <p class="muted small" data-scoring-rule>${t('openFactoryRule')}</p>
+        ${formatFields()}
         <label class="inline-label">${t('prepMinutes')} <input name="preparation" type="number" min="0" max="${MAX_PREPARATION_MIN}" step="1" required aria-describedby="prep-help"></label>
         <p class="muted small" id="prep-help">${t('prepHint')}</p>
+        <label class="check"><input name="lockEnrollment" type="checkbox"> ${t('lockEnrollment')}</label>
         <label class="inline-label">${t('durationMin')} <input name="duration" type="number" min="${MIN_DURATION_MIN}" max="${MAX_DURATION_MIN}" required></label>
+        <label class="inline-label">${tr('Rounds', '回合數')} <select name="rounds" aria-describedby="series-help">
+          <option>1</option><option>3</option><option>5</option>
+        </select></label>
+        <p class="muted small" id="series-help" hidden>${seriesRules()}</p>
         <label class="inline-label">${t('format')} <select name="teamSize" data-team-size>${sizeOpts}</select></label>
         <label class="check"><input name="expansion" type="checkbox"> ${t('expansionOption')}</label>
         <div class="expansion-only">
@@ -4532,6 +4753,7 @@ function showHostSetup(previous?: RoomInfo) {
           <p class="muted small" data-campaign-teams hidden></p>
           <p class="muted small" data-capacity>${t('capacity').replace('{n}', '30')}</p>
         </div>
+        <aside class="mission-fields small" data-exercise-review aria-live="polite" hidden></aside>
         <div class="actions"><button type="submit" class="primary">${t('createRoom')}</button></div>
         <p class="form-error" data-error></p>
         </form>
@@ -4542,6 +4764,12 @@ function showHostSetup(previous?: RoomInfo) {
   field('assistance').value = setup.assistance ?? 'standard';
   field('preparation').value = String((setup.preparationSec ?? 0) / 60);
   field('duration').value = String(setup.durationSec / 60);
+  field('rounds').value = String(previous?.rounds ?? 1);
+  const seriesHelp = form.querySelector<HTMLElement>('#series-help')!;
+  field('rounds').onchange = () => { seriesHelp.hidden = field('rounds').value === '1'; };
+  seriesHelp.hidden = field('rounds').value === '1';
+  field('lockEnrollment').checked = previous?.lockEnrollment ?? false;
+  setupFormat(form, previous);
   field('expansion').checked = setup.expansion;
   field('startTier').value = String(setup.startTier);
   field('maxTier').value = String(setup.maxTier ?? highestTier);
@@ -4580,6 +4808,7 @@ function showHostSetup(previous?: RoomInfo) {
   updateTeamFields(form);
   updateLayoutFields(form);
   updateTierFields(form);
+  updateExerciseReview(form);
 }
 
 function updateAssistanceInfo(form: HTMLFormElement) {
@@ -4642,7 +4871,7 @@ async function previewRoom(form: HTMLFormElement) {
   let cancelled = false;
   if (!campaign && code.length !== CODE_LENGTH) return;
   try {
-    const room = await api<Pick<RoomInfo, 'title' | 'durationSec' | 'preparationSec' | 'mission' | 'scoring' | 'challenge' | 'scenario' | 'teamSize' | 'teamCount' | 'lobbyPick' | 'startTier' | 'maxTier' | 'status'>>(`${competitionPath(code)}/info`);
+    const room = await api<Pick<RoomInfo, 'title' | 'durationSec' | 'preparationSec' | 'lockEnrollment' | 'competitionFormat' | 'automatedProduction' | 'attempt' | 'roundAttempt' | 'rounds' | 'round' | 'mission' | 'scoring' | 'challenge' | 'scenario' | 'teamSize' | 'teamCount' | 'lobbyPick' | 'startTier' | 'maxTier' | 'status'>>(`${competitionPath(code)}/info`);
     if (!form.isConnected || normaliseCompetitionCode(input.value) !== code) return;
     if (room.status === 'cancelled') {
       cancelled = true;
@@ -4713,7 +4942,11 @@ async function submitHost(form: HTMLFormElement) {
       ...(campaign ? { capacity: teamSize === 1 ? Number(fd.get('capacity')) : teamSize * teamCount } : {}),
       title,
       durationMin: Number(fd.get('duration')),
+      ...(Number(fd.get('rounds')) > 1 && { rounds: Number(fd.get('rounds')) }),
       preparationSec: Number(fd.get('preparation')) * 60,
+      lockEnrollment: fd.has('lockEnrollment') || fd.has('automatedProduction') || fd.get('competitionFormat') !== 'classroom',
+      ...(fd.get('competitionFormat') !== 'classroom' && { competitionFormat: fd.get('competitionFormat') }),
+      ...(fd.has('automatedProduction') && { automatedProduction: true }),
       assistance: fd.get('assistance') ?? 'standard',
       scoring: fd.get('scoring') === 'delivery' ? undefined : fd.get('scoring'),
       challenge: fd.has('challengeItem') ? {
@@ -4786,7 +5019,7 @@ function showCancelConfirmation(seat: HostSeat, room: RoomInfo, onCancelled: (ro
     sync();
     try {
       const auth = new URLSearchParams({ key: seat.hostKey });
-      const result = await api<{ room: RoomInfo }>(`${competitionPath(seat.code)}/cancel?${auth}`, { confirmation });
+      const result = await api<{ room: RoomInfo }>(`${competitionPath(seat.code)}/cancel?${auth}`, { confirmation, round: room.round ?? 1, attempt: room.attempt ?? 0 });
       forgetHost(seat);
       dialog.close();
       onCancelled(result.room);
@@ -4829,13 +5062,17 @@ function openHost(seat: HostSeat) {
     if (!hostView) return;
     if ('serverTime' in m) serverOffset = m.serverTime - Date.now();
     if (m.t === 'room') {
+      if (hostView.room?.round !== m.room.round || hostView.room?.attempt !== m.room.attempt) {
+        hostView.board = null;
+        endArmed = startArmed = 0;
+      }
       if (hostView.room && hostView.room.status !== m.room.status) hostView.note = '';
       // A force-start question goes stale once the teams change.
       else if (startArmed && Date.now() - startArmed > 3000) { hostView.note = ''; startArmed = 0; }
       if (m.room.status === 'cancelled') forgetHost(seat);
       hostView.room = m.room;
     }
-    if (m.t === 'board') hostView.board = m;
+    if (m.t === 'board' && (m.attempt ?? 0) === (hostView.room?.attempt ?? 0) && (m.round ?? 1) === (hostView.room?.round ?? 1)) hostView.board = m;
     if (m.t === 'error') hostView.note = errorText(m.message);
     renderHost();
   }, () => renderHost());
@@ -4871,13 +5108,24 @@ function renderHost() {
     ? `<button data-menu="host-start" class="primary big" ${players.length && !missingSeats ? '' : 'disabled'}>${t(notReadyTeams(r).length ? 'forceStart' : 'startComp')}</button>
        ${teamMode ? `<button data-menu="host-balance" ${unassigned ? '' : 'disabled'}>${t('autoBalance')} (${unassigned})</button>` : ''}`
     : r.status === 'running' ? `<button data-menu="host-${r.pausedAt === undefined ? 'pause' : 'resume'}">${t(r.pausedAt === undefined ? 'pause' : 'resumeComp')}</button>
-       <button data-menu="host-end" class="danger">${t('endComp')}</button>` : '';
-  const cancel = r?.status === 'lobby' || r?.status === 'running'
+       <button data-menu="host-end" class="danger">${t('endComp')}</button>`
+    : b?.final && !r.resultsHeld && anotherRound(r) ? `<button data-menu="host-next" class="primary big">${nextRoundLabel(r)}</button>` : '';
+  // An unscored round can still be cancelled.
+  const cancel = r?.status === 'lobby' || r?.status === 'running' || (r?.status === 'ended' && (!r.competitionFormat || r.resultsHeld) && b?.rows.some(row => row.unplayed))
     ? `<button data-menu="host-cancel">${t('cancelComp')}</button>` : '';
   const replacement = r?.status === 'cancelled'
     ? `<button data-menu="host-replace" class="primary">${t('createReplacement')}</button>` : '';
   const csv = r?.status === 'running' || r?.status === 'ended'
     ? `<a class="button" href="/api/rooms/${seat.code}/results.csv?key=${encodeURIComponent(seat.hostKey)}" download="results-${seat.code}.csv">${t('downloadCsv')}</a>` : '';
+  // Host info lists every seat with its live connection. Counts only; names stay in the roster below.
+  const online = r?.players ? players.filter(p => p.online).length : undefined;
+  const readiness = r?.status === 'lobby' ? readinessHtml(readinessChecks({
+    enrolled: r.playerCount, online, teamSize: r.teamSize, capacity: teamMode ? r.capacity : undefined,
+    shortTeams: notReadyTeams(r).length, unassigned: teamMode ? unassigned : 0, missingSeats,
+    hostConnected: hostView.net.status === 'open', preparationSec: r.preparationSec, lockEnrollment: r.lockEnrollment,
+  }), esc) : '';
+  const presence = (r?.status === 'running' || r?.status === 'ended') && online !== undefined && players.length
+    ? `<div class="muted" data-presence>${t('healthPresence')}: ${esc(presenceText({ online, offline: players.length - online, unknown: 0, unknownHeats: 0, heats: 1, ageMs: 0 })!)}</div>` : '';
   openOverlay(`
     <header class="modal-head"><div><p class="muted">${t('hostDashboard')}</p><h1>${esc(r?.title ?? seat.title)}</h1></div>
       <button data-menu="host-close">${t('backToMenu')}</button></header>
@@ -4894,18 +5142,20 @@ function renderHost() {
         ${r ? `<div class="muted">${t('assistance')} · ${t('assistance_' + (r.assistance ?? 'standard'))}</div>` : ''}
         <div class="host-timer" id="host-timer">${r ? competitionClock(r) : '…'}</div>
         <div class="muted">${t('players')}: ${r?.playerCount ?? 0}${teamMode ? ` · ${t('teamsInfo').replace('{c}', String(r!.teamCount)).replace('{n}', String(r!.teamSize))} · ${t(r!.lobbyPick ? 'pickOn' : 'pickOff')}` : ''} · ${t(r?.expansion ? 'expansionOn' : 'expansionOff')}${r?.expansion && r.expansionLayout ? ` (${t('areasPerFloor').replace('{n}', String(r.expansionLayout.areas))})` : ''} · ${r?.defectRate ? t('defectRateIs').replace('{p}', pct(r.defectRate)) : t('defectsOff')} · ${r?.creditLimit ? t('creditLimitIs').replace('{c}', money(r.creditLimit)) : t('noCredit')}</div>
-        <div class="actions">${buttons}${cancel}${csv}${replacement}</div>
+        ${presence}
+        <div class="actions">${buttons}${r ? hostControls(r, false, false, !!b?.rows.some(row => row.unplayed)) : ''}${cancel}${csv}${replacement}</div>
+        ${readiness}
         ${missingSeats ? `<p class="warn" role="alert">${t('missingSeats').replace('{n}', String(missingSeats))}</p>` : ''}
         ${r?.status === 'cancelled' ? `<p class="muted">${t('compCancelledHost')}</p>` : ''}
         ${r?.status === 'lobby' ? `<p class="muted small">${t('checkBeforeStart')}</p>` : ''}
         ${hostView.note ? `<p class="warn">${esc(hostView.note)}</p>` : ''}
         ${r?.status === 'lobby' && teamMode ? `<p class="muted small">${t('startBalances')}</p>` : ''}
-        ${r?.status === 'running' ? `<p class="muted small">${t(teamMode ? 'lateJoinTeam' : 'lateJoin')}</p>` : ''}
+        ${r?.status === 'running' && !r.lockEnrollment ? `<p class="muted small">${t(teamMode ? 'lateJoinTeam' : 'lateJoin')}</p>` : ''}
       </div>
     </div>
     ${r?.status === 'cancelled' ? '' : r?.status === 'lobby' && teamMode ? hostTeamsHtml(r, joinUrl)
       : r?.status === 'lobby' || !b ? `<h2>${t('players')}</h2><div class="chips">${chips}</div>`
-      : `<div data-debrief></div><h2>${t('leaderboard')}</h2>${boardTable(b.rows, undefined, true, r)}`}`, true);
+      : `${b.final ? seriesTable(b.rows) : ''}<div data-debrief></div><h2>${t('leaderboard')}</h2>${boardTable(b.rows, undefined, true, r)}`}`, true);
   if (b?.final && r?.status === 'ended') mountDebrief(overlayEl, r, b.rows);
 }
 

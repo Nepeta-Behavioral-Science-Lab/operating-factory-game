@@ -79,7 +79,8 @@ describe('expansion in a competition', () => {
     const row = r.leaderboard()[0];
     expect(row.worth).toEqual({ cash: 5000 - cheapest.price - 5, equipment: 5 * data.refundRate, land: cheapest.price });
     // Cash fell by the price + 5; the area keeps its value, the belt counts at half.
-    expect(row.netWorth).toBe(Math.round(5000 - 5 + 5 * data.refundRate));
+    // Net worth ranks to the cent.
+    expect(row.netWorth).toBe(Math.round((5000 - 5 + 5 * data.refundRate) * 100) / 100);
     expect(r.info(true).expansion).toBe(true);
     expect(r.info(true).expansionLayout).toEqual(STARTER_MAP.expansion);
   });

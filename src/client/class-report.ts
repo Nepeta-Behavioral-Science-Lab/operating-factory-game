@@ -6,8 +6,8 @@ const statusOrder = ['broken', 'noCash', 'blocked', 'starved', 'working'] as con
 const currentWip = (row: BoardRow) => row.costs?.stock === undefined ? tr('WIP now', '目前在製品') : tr('On site now','目前廠內存貨');
 const sold = () => tr('Good units sold', '售出良品數');
 const rates = () => tr(
-  'Live throughput and lead time use good sales in the last 60 seconds, or elapsed time for shorter runs. A dash indicates missing data.',
-  '即時產出率與前置時間採最近 60 秒售出的良品計算，未滿 60 秒則採實際經過時間。長橫線表示尚無資料。',
+  'Round figures use eligible deliveries since production started. Recent throughput and lead time use all good sales in the last 60 seconds, or elapsed time for shorter runs. A dash indicates missing data.',
+  '全場數據採開賽以來的計分良品交貨量計算。近期產出率與前置時間採最近 60 秒售出的全部良品計算，未滿 60 秒則採實際經過時間。長橫線表示尚無資料。',
 );
 
 export const conditionHeading = () => tr('Factory snapshot', '工廠概況');
@@ -37,7 +37,25 @@ export function factorySnapshot(r: BoardRow, mission: boolean, money: (n: number
     `${t('profit')} ${money(r.profit)}`,
     `${t('returnedByCustomers')} ${Number(r.defectsReturned)}`,
   ];
-  if (mission) details.push(`${t('throughput')} ${r.throughputPerMin.toFixed(1)}${t('perMin')}`, `${currentWip(r)} ${Number(r.wip)}`);
+  if (r.costs?.participationTicks != null && r.costs.elapsedTicks != null) {
+    const seconds = r.costs.participationTicks * TICK_MS / 1000;
+    const entry = (r.costs.elapsedTicks - r.costs.participationTicks) * TICK_MS / 1000;
+    if (entry) details.push(tr(`Joined at ${entry} s`, `第 ${entry} 秒加入`));
+    details.push(tr(`Participation ${seconds} s`, `參與 ${seconds} 秒`));
+  }
+  if (r.costs?.eligibleOrders != null) {
+    const orders = `${r.costs.ordersCompleted}/${r.costs.eligibleOrders}`;
+    details.push(tr(`Orders met / settled ${orders}`, `完成／已結算訂單 ${orders}`));
+  }
+  if (mission) details.push(
+    `${tr('All sales · 60 s','全部良品銷售 · 近 60 秒')} ${r.throughputPerMin.toFixed(1)}${t('perMin')}`,
+    `${t('lead')} ${r.throughputPerMin ? r.leadSec.toFixed(1) + ' s' : '—'}`, `${currentWip(r)} ${Number(r.wip)}`,
+  );
+  const round = r.roundFlow;
+  if (round) details.push(
+    `${tr('Round · eligible sales','全場計分良品銷售')} ${round.throughputPerMin == null ? '—' : round.throughputPerMin.toFixed(2) + t('perMin')}`,
+    `${tr('Round lead time','全場前置時間')} ${round.leadSec == null ? '—' : round.leadSec.toFixed(2) + ' s'}`,
+  );
   return `<div class="factory-states">${counts.join('')}</div><small class="members">${safe(details.join(' · '))}</small>`;
 }
 
@@ -46,7 +64,10 @@ export function finalComparison(rows: BoardRow[], own: BoardRow, money: (n: numb
   const peer = rows.find(r => r.rank > 0 && r.id !== own.id);
   if (!peer || !rows.some(r => r.rank === 1)) return '';
   const name = peer.teamNo === undefined ? peer.name : t('teamN').replace('{n}', String(peer.teamNo));
-  const benchmark = peer.rank === 1 ? tr('First place', '第一名') : tr('Next place', '下一名');
+  // In a delivery race nobody finished, rank 1 means the most progress, not a winner.
+  const unfinished = rows.some(r => r.mission) && rows.every(r => !r.mission || r.mission.finishTick === null);
+  const benchmark = peer.rank !== 1 ? tr('Next place', '下一名')
+    : unfinished ? tr('Most progress', '進度最多') : tr('First place', '第一名');
   const metric = (label: string, value: (r: BoardRow) => number | undefined, format: (v: number) => string = String) => {
     const a = value(own), b = value(peer);
     const show = (n?: number) => n === undefined ? '—' : safe(format(n));
@@ -57,6 +78,13 @@ export function finalComparison(rows: BoardRow[], own: BoardRow, money: (n: numb
   const metrics = [
     own.mission && peer.mission ? metric(t('deliveryProgress'), r => r.mission?.delivered)
       + metric(t('finishTime'), r => r.mission?.finishTick == null ? undefined : r.mission.finishTick * TICK_MS / 1000, seconds) : '',
+    ...(own.costs?.participationTicks == null ? [] : [
+      metric(tr('Entry after production start', '生產開始後加入時間'), r =>
+        r.costs?.participationTicks != null && r.costs.elapsedTicks != null
+          ? (r.costs.elapsedTicks - r.costs.participationTicks) * TICK_MS / 1000 : undefined, seconds),
+      metric(tr('Participation time', '參與時間'), r =>
+        r.costs?.participationTicks == null ? undefined : r.costs.participationTicks * TICK_MS / 1000, seconds),
+    ]),
     metric(t('netWorth'), r => r.netWorth, money),
     metric(t('revenue'), r => r.revenue, money),
     metric(t('profit'), r => r.profit, money),
@@ -72,18 +100,23 @@ export function finalComparison(rows: BoardRow[], own: BoardRow, money: (n: numb
     ...(own.manufacturedSold === undefined ? [] : [
       metric(tr('Eligible good deliveries', '符合條件的自製良品交貨量'), r => r.manufacturedSold),
       metric(tr('Returns on eligible products', '計分品項退貨量'), r => r.costs?.manufacturedReturns),
-      ...(own.costs?.manufacturedLeadTicks === undefined ? [] : [
+      ...(own.roundFlow || own.costs?.manufacturedLeadTicks === undefined ? [] : [
         metric(tr('Round lead time for eligible sales', '計分良品全場平均前置時間'), r =>
           r.manufacturedSold && r.costs?.manufacturedLeadTicks != null
             ? r.costs.manufacturedLeadTicks * TICK_MS / (1000 * r.manufacturedSold) : undefined, seconds),
       ]),
     ]),
     own.goodSold !== undefined || peer.goodSold !== undefined ? metric(sold(), r => r.goodSold) : '',
-    metric(t('throughput'), r => r.throughputPerMin, n => n.toFixed(1) + t('perMin')),
-    metric(t('lead'), r => r.throughputPerMin > 0 ? r.leadSec : undefined, seconds),
+    ...(own.roundFlow ? [
+      metric(tr('Round · eligible sales', '全場計分良品銷售'), r => r.roundFlow?.throughputPerMin, n => n.toFixed(2) + t('perMin')),
+      metric(tr('Round lead time for eligible sales', '計分良品全場平均前置時間'), r => r.roundFlow?.leadSec, seconds),
+    ] : []),
+    metric(tr('All good sales · 60 s', '全部良品銷售 · 近 60 秒'), r => r.throughputPerMin, n => n.toFixed(1) + t('perMin')),
+    metric(tr('All sales lead time · 60 s', '全部良品前置時間 · 近 60 秒'), r => r.throughputPerMin > 0 ? r.leadSec : undefined, seconds),
     metric(currentWip(own), r => r.wip),
     ...(own.costs?.stock === undefined ? [] : [
       metric(tr('Finished stock','成品庫存'), r=>r.costs?.stock),
+      metric(tr('Orders settled (met or missed)','已結算訂單（完成或逾期）'), r=>r.costs?.eligibleOrders),
       metric(tr('Orders met','完成訂單'), r=>r.costs?.ordersCompleted),
       metric(tr('Orders missed','逾期訂單'), r=>r.costs?.ordersMissed),
       metric(tr('Energy (kWh)','用電量（度）'), r=>r.costs?.kWh,n=>n.toFixed(3)),

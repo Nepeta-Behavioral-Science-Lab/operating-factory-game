@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { readSnapshot } from '../src/shared/grid-sync';
 import worker, { Room } from '../server/worker';
+import { UNPLAYED_APPROVAL_ERROR } from '../src/shared/protocol';
 
 vi.mock('cloudflare:workers', () => ({
   DurableObject: class {
@@ -273,10 +275,12 @@ describe('instructor pause', () => {
       expect(messages.at(-1)).toMatchObject({ t: 'ack', ok: false, error: 'The competition is paused.' });
       await restored.alarm();
       await restored.webSocketMessage(player, '{"t":"sync"}');
-      const { roundTrace, ...factory } = JSON.parse(snapshot);
+      const { roundTrace, ...factory } = readSnapshot(snapshot);
       expect(roundTrace.samples.length).toBeGreaterThan(1);
       expect(JSON.parse(messages.at(-1).state)).not.toHaveProperty('roundTrace');
-      expect(JSON.parse(messages.at(-1).state)).toEqual(factory);
+      const { salesMix, wipStages, retired, ...liveStats } = factory.stats;
+      expect([salesMix, wipStages, retired].every(Boolean)).toBe(true);
+      expect(JSON.parse(messages.at(-1).state)).toEqual({ ...factory, stats: liveStats });
       const late = await join(restored, 'Jo');
       expect(JSON.parse(await ctx.storage.get('s:' + late)).tick).toBe(100);
       await restored.webSocketMessage(host, '{"t":"pause"}');
@@ -628,6 +632,155 @@ describe('competition cancellation', () => {
     expect((await cancel(restored, hostKey, 'ABC234')).status).toBe(200);
   });
 
+  const host = { deserializeAttachment: () => ({ role: 'host' }), send: vi.fn() };
+  const cancelBody = (room, key, body) => room.fetch(new Request('https://room.test/api/rooms/ABC234/cancel?key=' + key, {
+    method: 'POST', body: JSON.stringify(body),
+  }));
+  async function endedRoom(settings, played) {
+    const ctx = context();
+    const room = new Room(ctx);
+    const { hostKey } = await room.init('ABC234', 'Class', 600, { expansion: false, ...settings });
+    await join(room, 'Sam');
+    await room.webSocketMessage(host, '{"t":"start"}');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(room.core.meta.startedAt + (played ? 1000 : 0));
+    try { await room.webSocketMessage(host, '{"t":"end"}'); } finally { clock.mockRestore(); }
+    expect(room.core.meta.status).toBe('ended');
+    return { ctx, room, hostKey };
+  }
+
+  it('cancels an ended round only while it is unplayed, with the same confirmation as the dashboard', async () => {
+    const { ctx, room, hostKey } = await endedRoom({ preparationSec: 120 }, false);
+    expect(room.core.leaderboard().every(r => r.unplayed)).toBe(true);
+    expect((await cancelBody(room, hostKey, {})).status).toBe(409);
+    // A stale tab from another round or attempt cannot cancel. Older tabs omit both.
+    expect(await (await cancelBody(room, hostKey, { confirmation: true, round: 2 })).json()).toEqual({ error: 'Round changed.' });
+    expect((await cancelBody(room, hostKey, { confirmation: true, attempt: 1 })).status).toBe(409);
+    expect((await (await cancelBody(new Room(ctx), hostKey, { confirmation: true, round: 1, attempt: 0 })).json()).room.status).toBe('cancelled');
+    expect((await ctx.storage.get('meta')).status).toBe('cancelled');
+    expect((await cancelBody(new Room(ctx), hostKey, { confirmation: true })).status).toBe(200);
+  });
+
+  it.each([true, false])('never cancels a scored round (code confirmation=%s)', async code => {
+    const { ctx, room, hostKey } = await endedRoom({}, true);
+    expect(room.core.leaderboard()[0].unplayed).toBeUndefined();
+    const res = await cancelBody(room, hostKey, { confirmation: code ? 'ABC234' : true });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: 'This competition has ended.' });
+    expect((await ctx.storage.get('meta')).status).toBe('ended');
+  });
+
+  it('keeps released official results of a played round', async () => {
+    const { ctx, room, hostKey } = await endedRoom({ preparationSec: 60, competitionFormat: 'formal' }, true);
+    await room.webSocketMessage(host, '{"t":"releaseResults"}');
+    expect(room.core.meta.resultsReleased).toBe(true);
+    const res = await cancelBody(new Room(ctx), hostKey, { confirmation: true });
+    expect(await res.json()).toEqual({ error: 'Released results cannot be cancelled.' });
+    expect((await ctx.storage.get('meta')).status).toBe('ended');
+  });
+
+  it('refuses approval of an unplayed formal round but keeps void-and-replay and cancellation', async () => {
+    const { ctx, room, hostKey } = await endedRoom({ preparationSec: 60, competitionFormat: 'formal' }, false);
+    host.send.mockClear();
+    await room.webSocketMessage(host, '{"t":"releaseResults"}');
+    expect(JSON.parse(host.send.mock.lastCall[0])).toEqual({ t: 'error', message: UNPLAYED_APPROVAL_ERROR });
+    const reloaded = new Room(ctx);
+    await reloaded.webSocketMessage(host, '{"t":"releaseResults"}');
+    expect((await ctx.storage.get('meta')).resultsReleased).toBeUndefined();
+    expect(reloaded.core.info(true)).toMatchObject({ status: 'ended', resultsHeld: true });
+    expect(reloaded.core.leaderboard().every(r => r.unplayed)).toBe(true);
+    // The instructor can still void and replay the round.
+    await reloaded.webSocketMessage(host, '{"t":"restartRound"}');
+    expect(reloaded.core.meta).toMatchObject({ status: 'running', attempt: 1 });
+    // A second unplayed attempt can be cancelled instead.
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(reloaded.core.meta.startedAt - 1000);
+    try { await reloaded.webSocketMessage(host, '{"t":"end","attempt":1}'); } finally { clock.mockRestore(); }
+    expect(reloaded.core.resultsHeld).toBe(true);
+    const res = await cancelBody(new Room(ctx), hostKey, { confirmation: true, round: 1, attempt: 1 });
+    expect((await res.json()).room.status).toBe('cancelled');
+  });
+
+  it('re-checks the status after reading the body, so an end during the request is respected', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(1_000_000);
+      const ctx = context();
+      const room = new Room(ctx);
+      const { hostKey } = await room.init('ABC234', 'Class', 600, { expansion: false });
+      await join(room, 'Sam');
+      await room.webSocketMessage(host, '{"t":"start"}');
+      vi.setSystemTime(1_005_000);
+      const req = new Request('https://room.test/api/rooms/ABC234/cancel?key=' + hostKey, { method: 'POST' });
+      vi.spyOn(req, 'json').mockImplementation(async () => {
+        await room.webSocketMessage(host, '{"t":"end"}');
+        return { confirmation: 'ABC234' };
+      });
+      expect(await (await room.fetch(req)).json()).toEqual({ error: 'This competition has ended.' });
+      expect((await ctx.storage.get('meta')).status).toBe('ended');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('restarts the displayed attempt in a campaign heat on the next round while fencing the old token', async () => {
+    const ctx = context();
+    const heat = new Room(ctx);
+    const code = 'CABCDEF';
+    await heat.campaignInit('ABC234', code, 'Campaign', 600, { rounds: 3, expansion: false }, 123);
+    const { playerId } = await heat.campaignJoin(code, 'ticket', 'Sam', null);
+    const now = Date.now();
+    await heat.campaignClock(code, now, 0, undefined, 1, { round: 1, seed: 123 });
+    await heat.campaignClock(code, now, 0, undefined, 2, { round: 1, seed: 123, attempt: 1 });
+    expect(heat.core.info(false)).toMatchObject({ round: 1, attempt: 1, roundAttempt: 1 });
+    await heat.campaignClock(code, now, now + 1000, undefined, 3, { round: 1, seed: 123, attempt: 1 });
+    await heat.campaignClock(code, now + 2000, 0, undefined, 4, { round: 2, seed: 124, attempt: 1, attemptBase: 1 });
+    const restored = new Room(ctx);
+    await restored.campaignClock(code, now + 2000, 0, undefined, 4, { round: 2, seed: 124, attempt: 1, attemptBase: 1 });
+    expect(restored.core.info(false)).toMatchObject({ round: 2, attempt: 1, roundAttempt: 0, status: 'running' });
+    const student = { deserializeAttachment: () => ({ role: 'player', id: playerId }), send: vi.fn() };
+    const action = { type: 'place', machine: 'extractor', x: 1, y: 2, dir: 0 };
+    await restored.webSocketMessage(student, JSON.stringify({ t: 'act', seq: 1, round: 2, attempt: 0, action }));
+    expect(JSON.parse(student.send.mock.calls[0][0])).toMatchObject({ t: 'ack', seq: 1, ok: false, error: 'Round restarted.' });
+    // A void in round 2 counts from the start of round 2.
+    await restored.campaignClock(code, now + 3000, 0, undefined, 5, { round: 2, seed: 124, attempt: 2, attemptBase: 1 });
+    expect(restored.core.info(false)).toMatchObject({ round: 2, attempt: 2, roundAttempt: 1 });
+    // A heat that first hears of round 3 takes the coordinator's base.
+    await restored.campaignClock(code, now + 4000, 0, undefined, 6, { round: 3, seed: 125, attempt: 2, attemptBase: 2 });
+    expect(restored.core.info(false)).toMatchObject({ round: 3, attempt: 2, roundAttempt: 0 });
+  });
+
+  it('shows the first attempt of the next standalone round after a replay, in the room and the audit history', async () => {
+    const ctx = context();
+    const room = new Room(ctx);
+    const { hostKey } = await room.init('ABC234', 'Series', 600, { rounds: 3, expansion: false, competitionFormat: 'tournament' });
+    const id = await join(room, 'Sam');
+    const player = { deserializeAttachment: () => ({ role: 'player', id }), send: vi.fn() };
+    const send = (socket, message) => room.webSocketMessage(socket, JSON.stringify(message));
+    await send(host, { t: 'start', round: 1 });
+    await send(host, { t: 'restartRound', round: 1, reason: 'Projector failed' });
+    expect(room.core.info(false)).toMatchObject({ attempt: 1, roundAttempt: 1 });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(room.core.meta.startedAt + 1000);
+    try { await send(host, { t: 'end', round: 1, attempt: 1 }); } finally { clock.mockRestore(); }
+    await send(host, { t: 'releaseResults', round: 1, attempt: 1 });
+    expect(room.core.meta.resultsReleased).toBe(true);
+    await send(host, { t: 'next', round: 1, attempt: 1 });
+    const restored = new Room(ctx);
+    await restored.webSocketMessage(host, '{"t":"pause","round":2,"attempt":1}');
+    expect(restored.core.meta.pausedAt).toBeDefined();
+    expect(restored.core.info(false)).toMatchObject({ round: 2, attempt: 1, roundAttempt: 0 });
+    // The token, not the visible number, still fences commands from before the replay.
+    host.send.mockClear();
+    await restored.webSocketMessage(host, '{"t":"resume","round":2,"attempt":0}');
+    expect(JSON.parse(host.send.mock.lastCall[0])).toEqual({ t: 'error', message: 'Round changed.' });
+    await restored.webSocketMessage(player, JSON.stringify({ t: 'act', seq: 1, round: 2, attempt: 0, action: { type: 'remove', x: 1, y: 2 } }));
+    expect(JSON.parse(player.send.mock.calls[0][0])).toMatchObject({ ok: false, error: 'Round restarted.' });
+    const history = await (await restored.fetch(new Request('https://room.test/api/rooms/ABC234/history?key=' + hostKey))).json();
+    expect(history.history.map(r => [r.round, r.attempt, r.roundAttempt, r.outcome, r.released])).toEqual([
+      [1, 0, 0, 'voided', undefined], [1, 1, 1, 'completed', true],
+    ]);
+    expect(history.audit.at(-2)).toMatchObject({ action: 'next', round: 2, attempt: 1, roundAttempt: 0 });
+    const log = await (await restored.fetch(new Request('https://room.test/api/rooms/ABC234/history.csv?n=audit&key=' + hostKey))).text();
+    expect(log).toMatch(/,next,2,1,/);
+    expect(log).toMatch(/,release,1,2,/);
+  });
+
   it('keeps a cancelled campaign heat stopped when clock and standings updates arrive late', async () => {
     const ctx = context();
     const heat = new Room(ctx);
@@ -646,6 +799,37 @@ describe('competition cancellation', () => {
 });
 
 describe('campaign room checkpoints', () => {
+  it('commits a formal final with its release flag and retries after a failed flag write', async () => {
+    const ctx = context();
+    const room = new Room(ctx);
+    const code = 'CABCDEF';
+    await room.campaignInit('TEAM23', code, 'Class', 600, {
+      teamSize: 1, expansion: false, defectRate: 0, competitionFormat: 'formal',
+    }, 123);
+    await room.campaignJoin(code, 'seat-A', 'Sam', null);
+    const now = Date.now();
+    await room.campaignClock(code, now - 1000, now);
+    const final = { code, asOf: now, final: true, top: [], own: [], total: 1 };
+    const kv = ctx.storage.kv;
+    const put = kv.put;
+    kv.put = (key, value) => {
+      if (key === 'meta') throw Error('failed approval write');
+      return put(key, value);
+    };
+    await expect(room.campaignStandings(final)).rejects.toThrow('failed approval write');
+    kv.put = put;
+    expect(kv.get('standings')?.final).not.toBe(true);
+    expect(kv.get('meta').resultsReleased).not.toBe(true);
+    await room.campaignStandings(final);
+    expect(kv.get('standings')).toEqual(final);
+    expect(kv.get('meta').resultsReleased).toBe(true);
+
+    // A checkpoint from an older worker could contain just the approved board.
+    kv.put('meta', { ...kv.get('meta'), resultsReleased: false });
+    await new Room(ctx).campaignStandings(final);
+    expect(kv.get('meta').resultsReleased).toBe(true);
+  });
+
   it.each([true, false])('restores the global final and only sends the authenticated factory row (teams=%s)', async teams => {
     const ctx = context();
     const room = new Room(ctx);
@@ -765,4 +949,95 @@ describe('campaign room checkpoints', () => {
       vi.useRealTimers();
     }
   });
+});
+
+describe('shared factory controls', () => {
+  it.each([0, 120])('coalesces team updates, allows shared editing and refreshes stale commands (preparation=%i)', async preparationSec => {
+    vi.useFakeTimers();
+    try {
+      const ctx = context();
+      const room = new Room(ctx);
+      await room.init('TEAM23', 'Workshop', 600, { teamSize: 2, teamCount: 2, preparationSec, expansion: false });
+      const [team, other] = await ctx.storage.get('teams');
+      const connect = async (name, group) => {
+        const id = await join(room, name, group.code);
+        const messages = [];
+        return {
+          deserializeAttachment: () => ({ role: 'player', id }),
+          send: raw => messages.push(JSON.parse(raw)),
+          messages,
+          snapshots: () => messages.filter(m => m.t === 'snapshot').map(m => JSON.parse(m.state)),
+        };
+      };
+      const a = await connect('Ada', team);
+      const b = await connect('Bea', team);
+      const c = await connect('Chris', other);
+      await room.webSocketMessage({ deserializeAttachment: () => ({ role: 'host' }) }, '{"t":"start","force":true}');
+      ctx.getWebSockets = role => role === 'player' ? [a, b, c] : [];
+      let seq = 0;
+      const edit = async (socket, action, ok = true) => {
+        const start = socket.messages.length;
+        await room.webSocketMessage(socket, JSON.stringify({ t: 'act', seq: ++seq, tick: 0, action, preparing: !!preparationSec }));
+        expect(socket.messages[start]).toMatchObject({ t: 'ack', seq, ok });
+        if (!ok) {
+          expect(socket.messages[start].error).toMatch(/station has changed/);
+          expect(socket.messages[start + 1]).toMatchObject({ t: 'snapshot' });
+        }
+      };
+      const at = { x: 1, y: 2 };
+      const place = { type: 'place', machine: 'extractor', dir: 0, ...at };
+      const rate = { type: 'setRate', ...at, perMin: 30 };
+      await edit(a, place);
+      await edit(b, { ...rate, id: 1 });
+      await edit(a, { ...rate, id: 1, perMin: 20 });
+      // Several edits share one authoritative update, sent within 40 ms of the first edit.
+      expect(b.snapshots()).toHaveLength(0);
+      vi.advanceTimersByTime(40);
+      expect(a.snapshots()).toHaveLength(1);
+      expect(b.snapshots()).toEqual(a.snapshots());
+      expect(Object.values(b.snapshots()[0].entities)[0]).toMatchObject({ id: 1, rateLimit: 20 });
+      await edit(b, { type: 'remove', ...at, id: 1 });
+      await edit(b, place);
+      await edit(b, { type: 'setBatch', ...at, id: 2, size: 2, intervalSec: 3 });
+      for (const stale of [rate, { ...rate, id: 1 }, { type: 'remove', ...at, id: 1 },
+        { type: 'sell', ...at, w: 2, h: 2, ids: [1] }]) {
+        await edit(a, stale, false);
+        expect(Object.values(a.snapshots().at(-1).entities)[0]).toMatchObject({ id: 2, batch: { size: 2 } });
+      }
+      await edit(a, { ...rate, id: 2 });
+      vi.advanceTimersByTime(75);
+      expect(b.snapshots()).toHaveLength(2);
+      expect(Object.values(b.snapshots().at(-1).entities)[0]).toMatchObject({ id: 2, rateLimit: 30 });
+      expect(c.messages).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+it('preserves seats and points across five fresh rounds, fences delayed commands and wraps the seed', async () => {
+  const ctx = context();
+  let room = new Room(ctx);
+  await room.init('ABC234', 'Series', 600, { rounds: 5, teamSize: 1, preparationSec: 60, scenario: { seed: 0xffffffff } });
+  const id = await join(room, 'Student');
+  const host = { deserializeAttachment: () => ({ role: 'host' }), send: vi.fn() };
+  const player = { deserializeAttachment: () => ({ role: 'player', id }), send: vi.fn() };
+  const send = (socket, t, round, extra) => room.webSocketMessage(socket, JSON.stringify({ t, round, ...extra }));
+  for (let round = 1; round <= 5; round++) {
+    await send(host, round === 1 ? 'start' : 'next', round === 1 ? 1 : round - 1);
+    room = new Room(ctx);
+    const action = { type: 'place', machine: 'extractor', x: 1, y: 2, dir: 0 };
+    await send(player, 'act', round - 1, { action, preparing: true, seq: 1 });
+    expect(JSON.parse(player.send.mock.calls.at(-2)[0])).toMatchObject({ t: 'ack', ok: false });
+    expect(room.core.meta.scenario.seed).toBe((round - 2) >>> 0);
+    expect(room.core.leaderboard()[0]).toMatchObject({ id, machines: 0 });
+    await send(player, 'act', round, { action, preparing: true, seq: 2 });
+    expect(JSON.parse(player.send.mock.lastCall[0])).toMatchObject({ t: 'ack', ok: true });
+    // Score a real production interval. A round stopped during preparation is void.
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(room.core.meta.startedAt + 1000);
+    try { await send(host, 'end', round); } finally { clock.mockRestore(); }
+    expect(room.core.leaderboard()[0].series).toMatchObject({ rank: 1, points: 100 * round });
+  }
+  await send(host, 'next', 5);
+  expect(room.core.meta.status).toBe('ended');
 });
